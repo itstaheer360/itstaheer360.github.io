@@ -4048,11 +4048,12 @@ function playerShoot() {
   // Compute 3D world origin of the gun muzzle
   const muzzleWorldPos = getPlayerMuzzleWorldPos();
 
-  // Spawn expanding gunpowder smoke from the barrel tip
-  spawnMuzzleSmoke(w.id, muzzleWorldPos, camera.getWorldDirection(new THREE.Vector3()));
-
   // Raycaster from screen center (camera view)
   raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const aimDir = raycaster.ray.direction.clone();
+
+  // Spawn expanding gunpowder smoke from the barrel tip
+  spawnMuzzleSmoke(w.id, muzzleWorldPos, aimDir);
 
   const targets = [];
   enemies.forEach(e => {
@@ -4205,7 +4206,10 @@ function playerShoot() {
     }
 
     // 4. Spawn high-velocity supersonic bullet projectile & tracer in 3D space
-    spawnPlayerBullet(w.id, muzzleWorldPos, shotDir, targetDist, targetPoint, targetNormal, isEnemyHit);
+    const bulletMuzzlePos = getPlayerMuzzleWorldPos(targetDist);
+    const bulletFlightDir = targetPoint ? targetPoint.clone().sub(bulletMuzzlePos).normalize() : shotDir;
+    const bulletDist = targetPoint ? bulletMuzzlePos.distanceTo(targetPoint) : targetDist;
+    spawnPlayerBullet(w.id, bulletMuzzlePos, bulletFlightDir, bulletDist, targetPoint, targetNormal, isEnemyHit);
   }
 
   // Start shotgun pump animation
@@ -4812,7 +4816,8 @@ function updatePlayer(dt) {
 
   camera.rotation.order = 'YXZ';
   camera.rotation.y = player.yaw;
-  camera.rotation.x = player.pitch;
+  camera.rotation.x = Math.max(-1.45, Math.min(1.45, player.pitch + weaponRecoil.pitchDisp));
+  camera.updateMatrixWorld(true);
 
   // Ã¢â€â‚¬Ã¢â€â‚¬ Movement vectors (XZ only; gravity handles Y)
   const sy = Math.sin(player.yaw);
@@ -4862,9 +4867,7 @@ function updatePlayer(dt) {
   camera.position.z = Math.max(-BOUND, Math.min(BOUND, camera.position.z));
 
   // Ã¢â€â‚¬Ã¢â€â‚¬ Shooting & Bat Charging
-  player.shootCooldown = Math.max(0, player.shootCooldown - dt);
   const w = cw();
-  if (mouseDown && w.auto) playerShoot();
 
   // Ã¢â€â‚¬Ã¢â€â‚¬ Bat Charge Meter UI
   const chargeContainer = document.getElementById('bat-charge-container');
@@ -5054,7 +5057,6 @@ function updatePlayer(dt) {
             }
           }
         } else if (!w.melee) {
-          gunGroup.rotation.x += (0 - gunGroup.rotation.x) * dt * 12;
           if (w.id === 'shotgun' && gunGroup.userData.leftHand && gunGroup.userData.handRest) {
             gunGroup.userData.leftHand.position.lerp(gunGroup.userData.handRest, dt * 15);
           }
@@ -5084,7 +5086,12 @@ function updatePlayer(dt) {
         muzzleFlash.rotation.z += dt * 20;
       }
     }
+    if (gunGroup) gunGroup.updateMatrixWorld(true);
   }
+
+  // Shooting: updates cooldown and fires automatic weapons with fully updated transforms
+  player.shootCooldown = Math.max(0, player.shootCooldown - dt);
+  if (mouseDown && w.auto) playerShoot();
 
   // Ã¢â€â‚¬Ã¢â€â‚¬ Screen shake
   if (shakeIntensity > 0) {
@@ -5616,12 +5623,57 @@ function updateBloodPuddles(dt) {
 }
 
 /** Compute the world position of the player's weapon muzzle */
-function getPlayerMuzzleWorldPos() {
+function getPlayerMuzzleWorldPos(targetDist) {
+  const w = cw();
+  const usingAds = isAds && !w.melee && !isSwitchingWeapon && !w.isReloading;
+  const isSniperScope = usingAds && w.id === 'sniper';
+
+  // In full-screen sniper scope overlay, bullet emerges directly along the scope reticle
+  if (isSniperScope) {
+    const fwd = camera.getWorldDirection(new THREE.Vector3());
+    const spawnDist = targetDist !== undefined && targetDist !== null
+      ? Math.min(0.4, Math.max(0.1, targetDist * 0.5))
+      : 0.4;
+    return camera.position.clone().addScaledVector(fwd, spawnDist);
+  }
+
+  // Use the exact projected 3D position of the weapon muzzle flash mesh
+  if (gunGroup && gunGroup.userData.muzzleFlash && weaponCamera) {
+    gunGroup.updateMatrixWorld(true);
+    weaponCamera.updateMatrixWorld(true);
+    weaponCamera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    // 1. Position of the weapon muzzle in weapon-camera space
+    const camMuzzlePos = new THREE.Vector3();
+    gunGroup.userData.muzzleFlash.getWorldPosition(camMuzzlePos);
+
+    // 2. Project using weaponCamera to obtain exact 2D screen NDC [-1, 1]
+    const screenNdc = camMuzzlePos.clone().project(weaponCamera);
+
+    // 3. Unproject screen NDC into world space via the main camera.
+    // Creates a ray starting at camera.position and pointing precisely through the on-screen muzzle.
+    const rayOrigin = camera.position.clone();
+    const rayTarget = new THREE.Vector3(screenNdc.x, screenNdc.y, 0.5).unproject(camera);
+    const rayDir = rayTarget.sub(rayOrigin).normalize();
+
+    // 4. Physical barrel distance in front of camera
+    const barrelDist = Math.abs(camMuzzlePos.z) || 0.8;
+    // Prevent spawning past close obstacles (point-blank shooting)
+    const spawnDist = targetDist !== undefined && targetDist !== null
+      ? Math.min(barrelDist, Math.max(0.12, targetDist * 0.6))
+      : barrelDist;
+
+    return rayOrigin.addScaledVector(rayDir, spawnDist);
+  }
+
+  // Robust fallback
   const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
   const rgt = new THREE.Vector3(1, 0, 0).applyEuler(camera.rotation);
   const up = new THREE.Vector3(0, 1, 0).applyEuler(camera.rotation);
 
-  if (isAds) {
+  if (usingAds) {
     return camera.position.clone()
       .addScaledVector(fwd, 0.75)
       .addScaledVector(up, -0.05);
@@ -6263,8 +6315,12 @@ function spawnPlayerBullet(weaponId, startPos, dir, targetDist, targetPoint, tar
     speed = 145;
   }
 
+  // Ensure tracer streak fits distance to target
+  const maxTracLen = Math.max(0.12, Math.min(length, (targetDist || 10) * 0.7));
+  const tracerLen = maxTracLen;
+
   // Glowing Tracer streak cylinder aligned with flight vector
-  const tracerGeo = new THREE.CylinderGeometry(radius * 0.35, radius, length, 8);
+  const tracerGeo = new THREE.CylinderGeometry(radius * 0.35, radius, tracerLen, 8);
   tracerGeo.rotateX(Math.PI / 2);
   const tracerMat = new THREE.MeshBasicMaterial({
     color: tracerColor,
@@ -6274,11 +6330,12 @@ function spawnPlayerBullet(weaponId, startPos, dir, targetDist, targetPoint, tar
     depthWrite: false
   });
   const tracerMesh = new THREE.Mesh(tracerGeo, tracerMat);
-  tracerMesh.position.z = length * 0.5;
+  tracerMesh.position.z = tracerLen * 0.5;
   bulletGroup.add(tracerMesh);
 
   // Bright incandescent core
-  const coreGeo = new THREE.CylinderGeometry(radius * 0.15, radius * 0.4, length * 0.75, 6);
+  const coreLen = tracerLen * 0.75;
+  const coreGeo = new THREE.CylinderGeometry(radius * 0.15, radius * 0.4, coreLen, 6);
   coreGeo.rotateX(Math.PI / 2);
   const coreMat = new THREE.MeshBasicMaterial({
     color: coreColor,
@@ -6288,8 +6345,14 @@ function spawnPlayerBullet(weaponId, startPos, dir, targetDist, targetPoint, tar
     depthWrite: false
   });
   const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-  coreMesh.position.z = length * 0.5;
+  coreMesh.position.z = coreLen * 0.5;
   bulletGroup.add(coreMesh);
+
+  // Incandescent bullet tip sphere at origin
+  const tipGeo = new THREE.SphereGeometry(radius * 0.55, 6, 6);
+  const tipMesh = new THREE.Mesh(tipGeo, coreMat);
+  tipMesh.position.set(0, 0, 0);
+  bulletGroup.add(tipMesh);
 
   // Orient bullet in 3D flight direction
   bulletGroup.position.copy(startPos);
@@ -6307,13 +6370,18 @@ function spawnPlayerBullet(weaponId, startPos, dir, targetDist, targetPoint, tar
     targetNormal: targetNormal ? targetNormal.clone() : new THREE.Vector3(0, 1, 0),
     isEnemy: !!isEnemy,
     weaponId: weaponId,
-    life: 1.5
+    life: 1.5,
+    isNew: true
   });
 }
 
 function updatePlayerBullets(dt) {
   for (let i = playerBullets.length - 1; i >= 0; i--) {
     const b = playerBullets[i];
+    if (b.isNew) {
+      b.isNew = false;
+      continue;
+    }
     const moveDist = b.speed * dt;
     b.distanceTraveled += moveDist;
     b.mesh.position.addScaledVector(b.dir, moveDist);
