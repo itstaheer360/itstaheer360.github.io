@@ -1,4 +1,4 @@
-// Admin State
+﻿// Admin State
 let isAdminUnlocked = false;
 let isGodMode = false;
 let isInfiniteAmmo = false;
@@ -2798,6 +2798,42 @@ class RemotePlayer {
       this._spurtNeckBlood(dt);
     }
 
+    // Bot AI movement & burst combat simulation
+    if (this.isBot && this.alive) {
+      this.botTimer = (this.botTimer || 0) + dt;
+      if (this.botTimer > 3.2) {
+        this.botTimer = 0;
+        const sp = getPvPSpawnPoint();
+        this.targetPos.set(sp.x, 0, sp.z);
+      }
+
+      const distToPlayer = this.group.position.distanceTo(camera.position);
+      if (distToPlayer < 24) {
+        this.targetYaw = Math.atan2(camera.position.x - this.group.position.x, camera.position.z - this.group.position.z);
+        this.botShootTimer = (this.botShootTimer || 0) + dt;
+        if (this.botShootTimer > 3.4 && player.alive && !killcamState.active) {
+          this.botShootTimer = 0;
+          playGunshot();
+          const muzzlePos = this.group.position.clone();
+          muzzlePos.y += 1.25;
+          const shotDir = camera.position.clone().sub(muzzlePos).normalize();
+          spawnPlayerBullet(this.weaponId || 'rifle', muzzlePos, shotDir, distToPlayer, camera.position.clone(), null, true);
+
+          if (Math.random() < 0.45 && respawnInvulnerableTimer <= 0 && !isGodMode) {
+            const dmg = 18 + Math.floor(Math.random() * 12);
+            player.health = Math.max(0, player.health - dmg);
+            showDamageOverlay();
+            updateHealthHUD();
+            playHitSound();
+
+            if (player.health <= 0 && player.alive) {
+              triggerLocalDeath(this.id, this.name, this.weaponId || 'rifle', false, false);
+            }
+          }
+        }
+      }
+    }
+
     this._updateNameplate();
   }
 
@@ -2837,14 +2873,14 @@ class RemotePlayer {
 
     if (this.hp <= 0) {
       if (canDecapitate && !this.headDestroyed) {
-        this.explodeHead(shotDir, hitPoint);
+        this.explodeHead(shotDir, hitPoint, attackerId);
       } else {
-        this.die(attackerId, shotDir);
+        this.die(attackerId, shotDir, false, false);
       }
     }
   }
 
-  explodeHead(shotDir, hitPoint) {
+  explodeHead(shotDir, hitPoint, attackerId = null) {
     if (this.headDestroyed) return;
     this.headDestroyed = true;
     this.hp = 0;
@@ -2888,11 +2924,11 @@ class RemotePlayer {
     spawnBloodFountain(headWorldPos, blastDir);
 
     // 7. Initiate corpse collapse
-    this.die(null, blastDir);
+    this.die(attackerId, blastDir, true, true);
     if (this.ragdoll) {
-      this.ragdoll.groupVelX *= 2.4;
-      this.ragdoll.groupVelZ *= 2.4;
+      this.ragdoll.fallPush.multiplyScalar(2.0);
     }
+  }
   }
 
   _spurtNeckBlood(dt) {
@@ -2924,10 +2960,11 @@ class RemotePlayer {
     }
   }
 
-  die(killerId = null, shotDir = null) {
+  die(killerId = null, shotDir = null, isHeadshot = false, canDecapitate = false) {
     if (!this.alive) return;
     this.alive = false;
     this.hp = 0;
+    this.deaths = (this.deaths || 0) + 1;
     playDeathSound();
 
     if (this.nameplateEl) this.nameplateEl.style.display = 'none';
@@ -2938,10 +2975,47 @@ class RemotePlayer {
       targetAngleX: (Math.random() > 0.5 ? 1 : -1) * (Math.PI / 2),
       velX: (Math.random() - 0.5) * 3,
       velZ: (Math.random() - 0.5) * 3,
-      fallPush: fallDir.multiplyScalar(3.5),
+      fallPush: fallDir.clone().multiplyScalar(3.5),
       settled: false,
       timer: 0
     };
+
+    // If local player scored this kill:
+    if (killerId === localPlayerId) {
+      localKills++;
+      const scoreGain = (isHeadshot || canDecapitate) ? 150 : 100;
+      localScore += scoreGain;
+      const kEl = document.getElementById('kills');
+      if (kEl) kEl.textContent = localKills;
+
+      const currentWeapon = cw();
+      const weaponId = currentWeapon ? currentWeapon.id : 'rifle';
+      addKillFeedItem(localPlayerName, this.name, weaponId, isHeadshot, canDecapitate);
+
+      if (networkManager) {
+        networkManager.broadcast({
+          type: 'kill',
+          killerId: localPlayerId,
+          killerName: localPlayerName,
+          victimId: this.id,
+          victimName: this.name,
+          weaponId: weaponId,
+          isHeadshot: isHeadshot,
+          canDecapitate: canDecapitate
+        });
+        networkManager._updateLeaderboardLocal();
+      }
+    }
+
+    // Bot automatic respawn
+    if (this.isBot) {
+      setTimeout(() => {
+        if (!this.alive) {
+          const sp = getPvPSpawnPoint();
+          this.respawn(sp.x, 0, sp.z);
+        }
+      }, 3500);
+    }
   }
 
   _updateRagdoll(dt) {
@@ -3061,44 +3135,93 @@ class NetworkManager {
     }
 
     this.mode = 'peer';
-    // Clean room name
-    const sanitizedRoom = 'DZ_' + currentRoomId.replace(/[^A-Za-z0-9]/g, '');
-    const myPeerId = sanitizedRoom + '_' + Math.random().toString(36).substring(2, 8);
-    localPlayerId = myPeerId;
+    const sanitizedRoom = 'DZ_' + currentRoomId.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    const hostPeerId = sanitizedRoom + '_HOST';
 
-    this.peer = new Peer(myPeerId, {
+    this._tryCreatePeer(hostPeerId, true, sanitizedRoom);
+  }
+
+  _tryCreatePeer(targetId, isHostAttempt, sanitizedRoom) {
+    const peerConfig = {
       host: '0.peerjs.com',
       port: 443,
       path: '/',
       secure: true,
       debug: 1
-    });
+    };
 
-    this.peer.on('open', (id) => {
+    let p;
+    try {
+      p = new Peer(targetId, peerConfig);
+    } catch (err) {
+      console.warn('Peer instantiation error, running bots:', err);
+      this._spawnOfflineBots();
+      return;
+    }
+
+    this.peer = p;
+
+    p.on('open', (id) => {
+      localPlayerId = id;
+      this.isHost = isHostAttempt;
       const netStatus = document.getElementById('network-status-text');
-      if (netStatus) netStatus.textContent = 'P2P CLOUD: CONNECTED';
-      console.log('[★] PeerJS Cloud Ready with ID:', id);
+      if (netStatus) {
+        netStatus.textContent = isHostAttempt ? 'P2P CLOUD: HOST READY' : 'P2P CLOUD: CONNECTED';
+      }
+      console.log(`[★] PeerJS Cloud connected as ${isHostAttempt ? 'HOST' : 'CLIENT'} (${id})`);
 
-      // Check if host peer exists or if we should be host
-      const hostPeerId = sanitizedRoom + '_HOST';
-      if (myPeerId !== hostPeerId) {
+      if (!isHostAttempt) {
+        // Connect to Room Host
+        const hostPeerId = sanitizedRoom + '_HOST';
         const conn = this.peer.connect(hostPeerId, { reliable: false });
         this._setupPeerConnection(conn);
       }
 
       this._updateLeaderboardLocal();
+
+      // Check if alone after 3.2s - spawn practice bots so arena is active and testable immediately
+      setTimeout(() => {
+        if (this.connections.size === 0 && remotePlayers.size === 0) {
+          console.log('[★] Solitary match - adding 2 combat training operators');
+          this._spawnOfflineBots();
+        }
+      }, 3200);
     });
 
-    this.peer.on('connection', (conn) => {
+    p.on('connection', (conn) => {
       this._setupPeerConnection(conn);
+
+      if (this.isHost) {
+        // Full mesh topology: notify newcomer of existing peers
+        const existingPeers = Array.from(this.connections.keys()).filter(id => id !== conn.peer);
+        conn.on('open', () => {
+          conn.send({
+            type: 'peer_mesh_list',
+            peers: existingPeers
+          });
+        });
+
+        // Notify other peers in room
+        this.broadcast({
+          type: 'new_peer_in_room',
+          peerId: conn.peer
+        });
+      }
     });
 
-    this.peer.on('error', (err) => {
-      console.warn('PeerJS broker note:', err.type);
-      const netStatus = document.getElementById('network-status-text');
-      if (netStatus) netStatus.textContent = 'P2P CLOUD READY';
+    p.on('error', (err) => {
+      console.warn('PeerJS event:', err.type, err.message);
+      if (isHostAttempt && (err.type === 'unavailable-id' || err.type === 'network')) {
+        // Room host already exists! Connect as a client peer!
+        try { p.destroy(); } catch (_) {}
+        const clientPeerId = sanitizedRoom + '_P_' + Math.random().toString(36).substring(2, 7).toUpperCase();
+        this._tryCreatePeer(clientPeerId, false, sanitizedRoom);
+      } else {
+        const netStatus = document.getElementById('network-status-text');
+        if (netStatus) netStatus.textContent = 'P2P CLOUD READY';
+      }
     });
-  }
+  }\n\n\ \ \ \ this\.mode\ =\ 'peer';\n\ \ \ \ const\ sanitizedRoom\ =\ 'DZ_'\ \+\ currentRoomId\.replace\(/\[\^A-Za-z0-9]/g,\ ''\)\.toUpperCase\(\);\n\ \ \ \ const\ hostPeerId\ =\ sanitizedRoom\ \+\ '_HOST';\n\n\ \ \ \ this\._tryCreatePeer\(hostPeerId,\ true,\ sanitizedRoom\);\n\ \ }\n\n\ \ _tryCreatePeer\(targetId,\ isHostAttempt,\ sanitizedRoom\)\ \{\n\ \ \ \ const\ peerConfig\ =\ \{\n\ \ \ \ \ \ host:\ '0\.peerjs\.com',\n\ \ \ \ \ \ port:\ 443,\n\ \ \ \ \ \ path:\ '/',\n\ \ \ \ \ \ secure:\ true,\n\ \ \ \ \ \ debug:\ 1\n\ \ \ \ };\n\n\ \ \ \ let\ p;\n\ \ \ \ try\ \{\n\ \ \ \ \ \ p\ =\ new\ Peer\(targetId,\ peerConfig\);\n\ \ \ \ }\ catch\ \(err\)\ \{\n\ \ \ \ \ \ console\.warn\('Peer\ instantiation\ error,\ running\ bots:',\ err\);\n\ \ \ \ \ \ this\._spawnOfflineBots\(\);\n\ \ \ \ \ \ return;\n\ \ \ \ }\n\n\ \ \ \ this\.peer\ =\ p;\n\n\ \ \ \ p\.on\('open',\ \(id\)\ =>\ \{\n\ \ \ \ \ \ localPlayerId\ =\ id;\n\ \ \ \ \ \ this\.isHost\ =\ isHostAttempt;\n\ \ \ \ \ \ const\ netStatus\ =\ document\.getElementById\('network-status-text'\);\n\ \ \ \ \ \ if\ \(netStatus\)\ \{\n\ \ \ \ \ \ \ \ netStatus\.textContent\ =\ isHostAttempt\ \?\ 'P2P\ CLOUD:\ HOST\ READY'\ :\ 'P2P\ CLOUD:\ CONNECTED';\n\ \ \ \ \ \ }\n\ \ \ \ \ \ console\.log\(`\[★]\ PeerJS\ Cloud\ connected\ as\ $\{isHostAttempt\ \?\ 'HOST'\ :\ 'CLIENT'}\ \($\{id}\)`\);\n\n\ \ \ \ \ \ if\ \(!isHostAttempt\)\ \{\n\ \ \ \ \ \ \ \ //\ Connect\ to\ Room\ Host\n\ \ \ \ \ \ \ \ const\ hostPeerId\ =\ sanitizedRoom\ \+\ '_HOST';\n\ \ \ \ \ \ \ \ const\ conn\ =\ this\.peer\.connect\(hostPeerId,\ \{\ reliable:\ false\ }\);\n\ \ \ \ \ \ \ \ this\._setupPeerConnection\(conn\);\n\ \ \ \ \ \ }\n\n\ \ \ \ \ \ this\._updateLeaderboardLocal\(\);\n\n\ \ \ \ \ \ //\ Check\ if\ alone\ after\ 3\.2s\ -\ spawn\ practice\ bots\ so\ arena\ is\ active\ and\ testable\ immediately\n\ \ \ \ \ \ setTimeout\(\(\)\ =>\ \{\n\ \ \ \ \ \ \ \ if\ \(this\.connections\.size\ ===\ 0\ &&\ remotePlayers\.size\ ===\ 0\)\ \{\n\ \ \ \ \ \ \ \ \ \ console\.log\('\[★]\ Solitary\ match\ -\ adding\ 2\ combat\ training\ operators'\);\n\ \ \ \ \ \ \ \ \ \ this\._spawnOfflineBots\(\);\n\ \ \ \ \ \ \ \ }\n\ \ \ \ \ \ },\ 3200\);\n\ \ \ \ }\);\n\n\ \ \ \ p\.on\('connection',\ \(conn\)\ =>\ \{\n\ \ \ \ \ \ this\._setupPeerConnection\(conn\);\n\n\ \ \ \ \ \ if\ \(this\.isHost\)\ \{\n\ \ \ \ \ \ \ \ //\ Full\ mesh\ topology:\ notify\ newcomer\ of\ existing\ peers\n\ \ \ \ \ \ \ \ const\ existingPeers\ =\ Array\.from\(this\.connections\.keys\(\)\)\.filter\(id\ =>\ id\ !==\ conn\.peer\);\n\ \ \ \ \ \ \ \ conn\.on\('open',\ \(\)\ =>\ \{\n\ \ \ \ \ \ \ \ \ \ conn\.send\(\{\n\ \ \ \ \ \ \ \ \ \ \ \ type:\ 'peer_mesh_list',\n\ \ \ \ \ \ \ \ \ \ \ \ peers:\ existingPeers\n\ \ \ \ \ \ \ \ \ \ }\);\n\ \ \ \ \ \ \ \ }\);\n\n\ \ \ \ \ \ \ \ //\ Notify\ other\ peers\ in\ room\n\ \ \ \ \ \ \ \ this\.broadcast\(\{\n\ \ \ \ \ \ \ \ \ \ type:\ 'new_peer_in_room',\n\ \ \ \ \ \ \ \ \ \ peerId:\ conn\.peer\n\ \ \ \ \ \ \ \ }\);\n\ \ \ \ \ \ }\n\ \ \ \ }\);\n\n\ \ \ \ p\.on\('error',\ \(err\)\ =>\ \{\n\ \ \ \ \ \ console\.warn\('PeerJS\ event:',\ err\.type,\ err\.message\);\n\ \ \ \ \ \ if\ \(isHostAttempt\ &&\ \(err\.type\ ===\ 'unavailable-id'\ \|\|\ err\.type\ ===\ 'network'\)\)\ \{\n\ \ \ \ \ \ \ \ //\ Room\ host\ already\ exists!\ Connect\ as\ a\ client\ peer!\n\ \ \ \ \ \ \ \ try\ \{\ p\.destroy\(\);\ }\ catch\ \(_\)\ \{}\n\ \ \ \ \ \ \ \ const\ clientPeerId\ =\ sanitizedRoom\ \+\ '_P_'\ \+\ Math\.random\(\)\.toString\(36\)\.substring\(2,\ 7\)\.toUpperCase\(\);\n\ \ \ \ \ \ \ \ this\._tryCreatePeer\(clientPeerId,\ false,\ sanitizedRoom\);\n\ \ \ \ \ \ }\ else\ \{\n\ \ \ \ \ \ \ \ const\ netStatus\ =\ document\.getElementById\('network-status-text'\);\n\ \ \ \ \ \ \ \ if\ \(netStatus\)\ netStatus\.textContent\ =\ 'P2P\ CLOUD\ READY';\n\ \ \ \ \ \ }\n\ \ \ \ }\);\n\ \ }
 
   _setupSocketListeners() {
     this.socket.on('init_self', (data) => {
@@ -3238,7 +3361,21 @@ class NetworkManager {
   _handlePeerMessage(msg) {
     if (!msg || !msg.type) return;
 
-    if (msg.type === 'greet') {
+    if (msg.type === 'peer_mesh_list') {
+      if (Array.isArray(msg.peers)) {
+        msg.peers.forEach(peerId => {
+          if (peerId !== localPlayerId && !this.connections.has(peerId) && this.peer) {
+            const c = this.peer.connect(peerId, { reliable: false });
+            this._setupPeerConnection(c);
+          }
+        });
+      }
+    } else if (msg.type === 'new_peer_in_room') {
+      if (msg.peerId !== localPlayerId && !this.connections.has(msg.peerId) && this.peer) {
+        const c = this.peer.connect(msg.peerId, { reliable: false });
+        this._setupPeerConnection(c);
+      }
+    } else if (msg.type === 'greet') {
       if (!remotePlayers.has(msg.id)) {
         new RemotePlayer(msg.id, msg.name, msg.pos.x, msg.pos.z);
         addKillFeedItem('SYSTEM', `${msg.name} connected via P2P`, null, false, false);
@@ -3411,11 +3548,14 @@ class NetworkManager {
   }
 
   _spawnOfflineBots() {
+    if (this._botsSpawned) return;
+    this._botsSpawned = true;
     for (let i = 0; i < 3; i++) {
       const sp = getPvPSpawnPoint();
       const bot = new RemotePlayer('bot_' + i, ['Viper', 'Ghost', 'Spectre'][i], sp.x, sp.z);
       bot.weaponId = ['shotgun', 'rifle', 'sniper'][i];
       bot._attachWeaponModel(bot.weaponId);
+      bot.isBot = true;
     }
     this._updateLeaderboardLocal();
   }
@@ -4274,7 +4414,7 @@ class Enemy {
     }
   }
 
-  explodeHead(shotDir, hitPoint) {
+  explodeHead(shotDir, hitPoint, attackerId = null) {
     if (this.headDestroyed) return;
     this.headDestroyed = true;
     this.neckBloodTimer = 2.8;
@@ -4723,7 +4863,7 @@ class BossSniper {
     if (txt) txt.textContent = `${this.hp} / ${this.maxHp}`;
   }
 
-  explodeHead(shotDir, hitPoint) {
+  explodeHead(shotDir, hitPoint, attackerId = null) {
     // Boss head cannot be popped at distance, dies with honor
   }
 
@@ -8088,6 +8228,36 @@ function init() {
       if (rInp) rInp.value = randomCode;
     });
   }
+
+  const btnCopyLink = document.getElementById('btn-copy-link');
+  if (btnCopyLink) {
+    btnCopyLink.addEventListener('click', () => {
+      const rInp = document.getElementById('room-code-input');
+      const code = (rInp && rInp.value.trim()) ? rInp.value.trim() : 'GLOBAL-PVP';
+      const url = window.location.origin + window.location.pathname + '?room=' + encodeURIComponent(code);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => {
+          const orig = btnCopyLink.textContent;
+          btnCopyLink.textContent = 'COPIED! ✅';
+          setTimeout(() => btnCopyLink.textContent = orig, 2000);
+        }).catch(() => {
+          prompt('Copy this invite link:', url);
+        });
+      } else {
+        prompt('Copy this invite link:', url);
+      }
+    });
+  }
+
+  // Pre-fill room code from URL query parameter ?room=XYZ
+  try {
+    const urlParams = new URLSearchParams(window.location.search);
+    const roomFromUrl = urlParams.get('room');
+    if (roomFromUrl) {
+      const rInp = document.getElementById('room-code-input');
+      if (rInp) rInp.value = roomFromUrl.toUpperCase();
+    }
+  } catch (_) {}
 
   const lbOverlay = document.getElementById('leaderboard-overlay');
   if (lbOverlay) {

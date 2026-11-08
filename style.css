@@ -1872,6 +1872,7 @@ kbd {
 .mp-room-row {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .mp-room-input {
