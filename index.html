@@ -40,6 +40,22 @@
       </div>
       
       <div class="loadout-container">
+        <!-- Multiplayer Operator Setup -->
+        <div class="mp-lobby-card">
+          <div class="mp-header-row">
+            <span>OPERATOR PROFILE &amp; NETWORK</span>
+            <span class="mp-status-pill"><span class="mp-status-dot"></span> <span id="network-status-text">PvP COMBAT READY</span></span>
+          </div>
+          <div class="mp-name-input-wrap">
+            <label for="player-name-input">CALLSIGN / OPERATOR NAME</label>
+            <input type="text" id="player-name-input" class="mp-name-input" maxlength="16" placeholder="Enter CallSign..." value="Operator" />
+          </div>
+          <div class="mp-room-row">
+            <input type="text" id="room-code-input" class="mp-room-input" placeholder="ROOM CODE (OPTIONAL)" maxlength="10" />
+            <button id="btn-create-room" class="mp-small-btn" title="Create a custom room">🎲 NEW ROOM</button>
+          </div>
+        </div>
+
         <div class="loadout-header">
           <span class="loadout-header-tag">TACTICAL LOADOUT CONFIGURATION</span>
           <span class="loadout-header-line"></span>
@@ -73,7 +89,7 @@
 
       <nav class="menu-buttons" aria-label="Main menu">
         <button id="play-btn" class="menu-btn primary play-action" aria-label="Start game">
-          <span class="btn-icon">▶</span> DEPLOY MISSION
+          <span class="btn-icon">▶</span> ENTER MULTIPLAYER MATCH
         </button>
         <div class="secondary-btn-row">
           <button id="controls-btn" class="menu-btn secondary-btn" aria-label="View controls">
@@ -91,8 +107,8 @@
           <span class="discord-server-badge">T DEVS!</span>
         </a>
       </nav>
-      <div class="menu-footer" id="menu-footer-hint">WASD MOVE · MOUSE AIM · CLICK TO SHOOT · R RELOAD · 1/2/3 WEAPONS</div>
-      <div class="menu-credit">DEADZONE // CREATED BY TAHEER</div>
+      <div class="menu-footer" id="menu-footer-hint">WASD MOVE · MOUSE AIM · CLICK TO SHOOT · [TAB] LEADERBOARD · R RELOAD · 1/2/3 WEAPONS</div>
+      <div class="menu-credit">DEADZONE MULTIPLAYER PvP // CREATED BY TAHEER</div>
     </div>
   </div>
 
@@ -109,6 +125,7 @@
         <div class="ctrl-item"><kbd>W A S D</kbd><span>Move</span></div>
         <div class="ctrl-item"><kbd>MOUSE</kbd><span>Look around</span></div>
         <div class="ctrl-item"><kbd>LEFT CLICK</kbd><span>Shoot / Swing</span></div>
+        <div class="ctrl-item"><kbd>TAB</kbd><span>Leaderboard (Toggle)</span></div>
         <div class="ctrl-item"><kbd>R</kbd><span>Reload</span></div>
         <div class="ctrl-item"><kbd>1</kbd><span>Assault Rifle</span></div>
         <div class="ctrl-item"><kbd>2</kbd><span>Pistol</span></div>
@@ -182,6 +199,12 @@
     <!-- ─── HUD ─── -->
     <div id="hud" aria-label="Heads-up display">
 
+      <!-- Leaderboard Toggle Button (Clickable / Mobile / Touch) -->
+      <button id="hud-tab-btn" aria-label="Toggle Match Leaderboard">📊 [TAB] LEADERBOARD</button>
+
+      <!-- Live Kill Feed -->
+      <div id="killfeed-container" aria-live="polite"></div>
+
       <!-- Crosshair -->
       <div id="crosshair" aria-hidden="true">
         <div class="ch-line ch-top"></div>
@@ -199,32 +222,13 @@
 
       <!-- Top bar -->
       <div id="hud-top">
-        <div id="wave-display" aria-live="polite">WAVE <span id="wave-num">1</span></div>
-        <div id="kill-count" aria-live="polite"><span id="kills">0</span> KILLS</div>
+        <div id="wave-display" aria-live="polite">⚔ <span id="wave-num">PvP ARENA</span></div>
+        <div id="kill-count" aria-live="polite"><span id="kills">0</span> KILLS · <span id="deaths-hud">0</span> DEATHS</div>
       </div>
 
-      <!-- Boss Health & Alert Banner -->
-      <div id="boss-hud" class="hidden" aria-live="assertive">
-        <div class="boss-hud-header">
-          <span class="boss-warning-icon">⚠</span>
-          <span class="boss-name">DEADEYE — APEX SNIPER BOSS</span>
-          <span class="boss-hp-num" id="boss-hp-text">1800 / 1800</span>
-        </div>
-        <div class="boss-bar-frame">
-          <div id="boss-bar-fill"></div>
-        </div>
-      </div>
-
-      <div id="laser-lock-warning" class="hidden" aria-live="assertive">
-        <div class="laser-warning-box">
-          <span class="laser-flash-dot"></span>
-          <span>SNIPER LOCKED — GET TO COVER!</span>
-        </div>
-      </div>
-
-      <!-- Enemy counter -->
+      <!-- Combatants counter -->
       <div id="enemy-counter" aria-live="polite">
-        ENEMIES: <span id="enemy-num">0</span>
+        OPERATORS: <span id="enemy-num">1</span>
       </div>
 
       <!-- Bottom bar -->
@@ -263,6 +267,89 @@
         <div class="scope-center-dot"></div>
       </div>
     </div><!-- /hud -->
+
+    <!-- 3D Remote Player Nameplates Container -->
+    <div id="player-nameplates-container" aria-hidden="true"></div>
+
+    <!-- ═══════════════════════════════════════════
+         KILLCAM OVERLAY (ACTIVATES ON DEATH)
+    ═══════════════════════════════════════════ -->
+    <div id="killcam-overlay" aria-hidden="true">
+      <div class="killcam-letterbox-top">
+        <div class="killcam-badge">
+          <span class="killcam-rec-dot"></span>
+          <span>KILLCAM // KILLER PERSPECTIVE</span>
+        </div>
+      </div>
+
+      <div class="killcam-banner-card">
+        <div class="kc-killed-by-label">ELIMINATED BY</div>
+        <div class="kc-killer-name" id="kc-killer-name">UNKNOWN OPERATOR</div>
+        <div class="kc-meta-grid">
+          <div class="kc-meta-item">
+            <span class="kc-meta-lbl">WEAPON</span>
+            <span class="kc-meta-val" id="kc-weapon-name">SHOTGUN</span>
+          </div>
+          <div class="kc-meta-item">
+            <span class="kc-meta-lbl">KILLER HP</span>
+            <span class="kc-meta-val" id="kc-killer-hp">100 HP</span>
+          </div>
+          <div class="kc-meta-item">
+            <span class="kc-meta-lbl">DISTANCE</span>
+            <span class="kc-meta-val" id="kc-distance">3.2m</span>
+          </div>
+        </div>
+        <div id="kc-gore-badge" class="kc-meta-val headshot-gore hidden">💥 CATASTROPHIC CLOSE-RANGE HEADSHOT — DECAPITATED!</div>
+        <div class="kc-respawn-countdown" id="kc-countdown">RESPAWNING IN 3...</div>
+      </div>
+
+      <div class="killcam-letterbox-bottom">
+        <span style="font-family: var(--font-title); font-size: 0.72rem; color: #ff5577; letter-spacing: 0.15em;">SPECTATING KILLER</span>
+        <span style="font-family: var(--font-hud); font-size: 0.78rem; color: var(--text-dim);">TACTICAL AUTO-RESPAWN ENABLED</span>
+      </div>
+    </div>
+
+    <!-- ═══════════════════════════════════════════
+         LEADERBOARD OVERLAY (TAB POPUP)
+    ═══════════════════════════════════════════ -->
+    <div id="leaderboard-overlay" role="dialog" aria-label="Match Leaderboard">
+      <div class="leaderboard-modal">
+        <div class="lb-header-bar">
+          <div class="lb-title-group">
+            <span class="lb-title-icon">🏆</span>
+            <div class="lb-title-text">DEADZONE // COMBAT LEADERBOARD</div>
+          </div>
+          <div class="lb-match-info">
+            <span class="lb-room-tag" id="lb-room-display">ROOM: PUBLIC</span>
+            <span id="lb-player-count">1 OPERATORS</span>
+          </div>
+        </div>
+
+        <div class="lb-table-wrap">
+          <table class="lb-table">
+            <thead>
+              <tr>
+                <th style="width: 45px;">#</th>
+                <th>OPERATOR</th>
+                <th style="width: 80px; text-align: center;">SCORE</th>
+                <th style="width: 70px; text-align: center;">KILLS</th>
+                <th style="width: 70px; text-align: center;">DEATHS</th>
+                <th style="width: 70px; text-align: center;">K/D</th>
+                <th style="width: 70px; text-align: center;">PING</th>
+              </tr>
+            </thead>
+            <tbody id="leaderboard-tbody">
+              <!-- Populated dynamically via updateLeaderboardUI() -->
+            </tbody>
+          </table>
+        </div>
+
+        <div class="lb-footer-hint">
+          <span>Sort order: Kills &amp; Combat Score</span>
+          <span><span class="lb-tab-key-tag">TAB</span> OR CLICK TO TOGGLE</span>
+        </div>
+      </div>
+    </div>
 
     <!-- Enemy HP bars container (positioned via JS) -->
     <div id="enemy-hp-container" aria-hidden="true"></div>
@@ -387,7 +474,11 @@
 
   <!-- Three.js -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-  <script src="game.js?v=4"></script>
+  <!-- PeerJS (Free WebRTC Cloud Broker for Browser-to-Browser PvP) -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- Socket.IO Client (For dedicated Node.js server connections) -->
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="game.js?v=5"></script>
 </body>
 
 </html>

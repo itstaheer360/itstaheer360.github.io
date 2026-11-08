@@ -1,0 +1,25 @@
+{
+  "name": "deadzone-fps-multiplayer",
+  "version": "2.0.0",
+  "description": "DEADZONE 3D Multiplayer FPS - Human vs Human PvP Deathmatch",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [
+    "threejs",
+    "fps",
+    "multiplayer",
+    "pvp",
+    "deathmatch",
+    "socketio",
+    "webrtc"
+  ],
+  "author": "Taheer",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}
+

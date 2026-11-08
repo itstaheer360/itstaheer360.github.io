@@ -26,6 +26,57 @@ let weaponScene, weaponCamera;
 /** @type {'menu'|'playing'|'paused'|'wavecomplete'|'gameover'} */
 let gameState = 'menu';
 
+// ── MULTIPLAYER PvP STATE ──
+let localPlayerId = 'p_' + Math.random().toString(36).substring(2, 9);
+let localPlayerName = 'Operator';
+let localKills = 0;
+let localDeaths = 0;
+let localScore = 0;
+let localPing = 20;
+let currentRoomId = 'GLOBAL-PVP';
+const remotePlayers = new Map(); // id -> RemotePlayer
+let isLeaderboardOpen = false;
+let networkManager = null;
+let respawnInvulnerableTimer = 0;
+
+// Tactical Arena PvP Spawn Points
+const PVP_SPAWNS = [
+  new THREE.Vector3(-28, 1.65, -28),
+  new THREE.Vector3(28, 1.65, 28),
+  new THREE.Vector3(-28, 1.65, 28),
+  new THREE.Vector3(28, 1.65, -28),
+  new THREE.Vector3(0, 1.65, -24),
+  new THREE.Vector3(0, 1.65, 24),
+  new THREE.Vector3(-24, 1.65, 0),
+  new THREE.Vector3(24, 1.65, 0),
+  new THREE.Vector3(-14, 1.65, -14),
+  new THREE.Vector3(14, 1.65, 14)
+];
+
+function getPvPSpawnPoint() {
+  const p = PVP_SPAWNS[Math.floor(Math.random() * PVP_SPAWNS.length)];
+  return new THREE.Vector3(
+    p.x + (Math.random() - 0.5) * 2.5,
+    p.y,
+    p.z + (Math.random() - 0.5) * 2.5
+  );
+}
+
+// Killcam state
+const killcamState = {
+  active: false,
+  killerId: null,
+  killerName: 'Unknown',
+  killerHp: 100,
+  weaponId: 'rifle',
+  distance: '0m',
+  isHeadshot: false,
+  canDecapitate: false,
+  timer: 0,
+  maxDuration: 3.5,
+  orbitAngle: 0
+};
+
 let wave = 1;
 let kills = 0;
 
@@ -2510,6 +2561,1089 @@ function createWeapon() {
   gunGroup = null;
 }
 
+// ════════════════════════════════════════════════════════════
+//  MULTIPLAYER PvP HUMAN OPERATOR CLASS (RemotePlayer)
+// ════════════════════════════════════════════════════════════
+class RemotePlayer {
+  constructor(id, name, spawnX = 0, spawnZ = 0) {
+    this.id = id;
+    this.name = name || ('Operator_' + id.substring(0, 4));
+    this.hp = 100;
+    this.maxHp = 100;
+    this.alive = true;
+    this.headDestroyed = false;
+    this.weaponId = 'rifle';
+    this.isCrouch = false;
+    this.isSprint = false;
+    this.isShooting = false;
+    this.isReloading = false;
+
+    // Movement interpolation targets
+    this.targetPos = new THREE.Vector3(spawnX, 1.65, spawnZ);
+    this.targetYaw = 0;
+    this.targetPitch = 0;
+    this.velocity = new THREE.Vector3();
+    this.bobPhase = Math.random() * Math.PI * 2;
+
+    this._buildMesh(spawnX, spawnZ);
+    this._buildNameplate();
+
+    // Register into remotePlayers map & alias list
+    remotePlayers.set(this.id, this);
+    enemies.push(this);
+  }
+
+  _buildMesh(x, z) {
+    this.group = new THREE.Group();
+    this.group.position.set(x, 0, z);
+
+    // Tactical Operator Materials
+    const suitMat = new THREE.MeshLambertMaterial({ color: 0x242b35 }); // Dark tactical combat uniform
+    const vestMat = new THREE.MeshLambertMaterial({ color: 0x14181f }); // Heavy ballistic plate carrier
+    const skinMat = new THREE.MeshLambertMaterial({ color: 0xd69f78 }); // Human operator skin
+    const helmetMat = new THREE.MeshLambertMaterial({ color: 0x1d2229 }); // Kevlar ballistic helmet
+    const visorMat = new THREE.MeshBasicMaterial({ color: 0x00e5ff }); // Glowing tactical HUD visor
+    const bootMat = new THREE.MeshLambertMaterial({ color: 0x0c0f14 }); // Combat boots
+    const pouchMat = new THREE.MeshLambertMaterial({ color: 0x36404f }); // Mag pouches
+
+    // 1. Torso with Tactical Vest & Pouches
+    this.torso = new THREE.Group();
+    this.torso.position.y = 0.85;
+
+    const chestMesh = new THREE.Mesh(new THREE.BoxGeometry(0.50, 0.65, 0.28), suitMat);
+    chestMesh.castShadow = true;
+    this.torso.add(chestMesh);
+
+    // Ballistic Armor Plate Front & Back
+    const vestFront = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.48, 0.08), vestMat);
+    vestFront.position.set(0, 0.02, -0.14);
+    this.torso.add(vestFront);
+
+    const vestBack = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.48, 0.08), vestMat);
+    vestBack.position.set(0, 0.02, 0.14);
+    this.torso.add(vestBack);
+
+    // Tactical ammo pouches
+    for (let p = -1; p <= 1; p++) {
+      const pouch = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.16, 0.06), pouchMat);
+      pouch.position.set(p * 0.13, -0.12, -0.18);
+      this.torso.add(pouch);
+    }
+    this.group.add(this.torso);
+
+    // 2. Head with Tactical Combat Helmet & Visor
+    this.head = new THREE.Group();
+    this.head.position.y = 1.55;
+
+    // Human Head
+    const headCore = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.30, 0.28), skinMat);
+    headCore.castShadow = true;
+    this.head.add(headCore);
+
+    // Kevlar Combat Helmet Dome
+    const helmetMesh = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.18, 0.33), helmetMat);
+    helmetMesh.position.set(0, 0.10, 0.01);
+    this.head.add(helmetMesh);
+
+    // Tactical NVG/Visor Goggles
+    const visorMesh = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.07, 0.08), visorMat);
+    visorMesh.position.set(0, 0.04, -0.15);
+    this.head.add(visorMesh);
+
+    this.group.add(this.head);
+
+    // 3. Arms & Tactical Weapon Mount
+    this.leftArm = new THREE.Group();
+    this.leftArm.position.set(-0.35, 1.15, 0);
+    const lArmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.58, 0.16), suitMat);
+    lArmMesh.position.y = -0.22;
+    lArmMesh.castShadow = true;
+    this.leftArm.add(lArmMesh);
+    this.group.add(this.leftArm);
+
+    this.rightArm = new THREE.Group();
+    this.rightArm.position.set(0.35, 1.15, 0);
+    const rArmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.58, 0.16), suitMat);
+    rArmMesh.position.y = -0.22;
+    rArmMesh.castShadow = true;
+    this.rightArm.add(rArmMesh);
+
+    // Miniature 3D Weapon Model in Hand
+    this.weaponGroup = new THREE.Group();
+    this.weaponGroup.position.set(0, -0.45, -0.25);
+    this._attachWeaponModel(this.weaponId);
+    this.rightArm.add(this.weaponGroup);
+    this.group.add(this.rightArm);
+
+    // 4. Legs & Combat Boots
+    this.leftLeg = new THREE.Group();
+    this.leftLeg.position.set(-0.16, 0.60, 0);
+    const lLegMesh = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.65, 0.20), suitMat);
+    lLegMesh.position.y = -0.30;
+    lLegMesh.castShadow = true;
+    this.leftLeg.add(lLegMesh);
+
+    const lBoot = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.14, 0.25), bootMat);
+    lBoot.position.set(0, -0.60, -0.03);
+    this.leftLeg.add(lBoot);
+    this.group.add(this.leftLeg);
+
+    this.rightLeg = new THREE.Group();
+    this.rightLeg.position.set(0.16, 0.60, 0);
+    const rLegMesh = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.65, 0.20), suitMat);
+    rLegMesh.position.y = -0.30;
+    rLegMesh.castShadow = true;
+    this.rightLeg.add(rLegMesh);
+
+    const rBoot = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.14, 0.25), bootMat);
+    rBoot.position.set(0, -0.60, -0.03);
+    this.rightLeg.add(rBoot);
+    this.group.add(this.rightLeg);
+
+    scene.add(this.group);
+  }
+
+  _attachWeaponModel(weaponId) {
+    while (this.weaponGroup.children.length > 0) {
+      this.weaponGroup.remove(this.weaponGroup.children[0]);
+    }
+
+    const gunMat = new THREE.MeshLambertMaterial({ color: 0x111111 });
+    const woodMat = new THREE.MeshLambertMaterial({ color: 0x5a2d0c });
+
+    if (weaponId === 'shotgun') {
+      const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, 0.62), gunMat);
+      const stock = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.12, 0.25), woodMat);
+      stock.position.z = 0.28;
+      this.weaponGroup.add(barrel);
+      this.weaponGroup.add(stock);
+    } else if (weaponId === 'sniper') {
+      const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.08, 0.85), gunMat);
+      const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.22, 8), gunMat);
+      scope.rotation.x = Math.PI / 2;
+      scope.position.set(0, 0.08, 0.05);
+      this.weaponGroup.add(barrel);
+      this.weaponGroup.add(scope);
+    } else if (weaponId === 'bat') {
+      const batMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.025, 0.75, 8), gunMat);
+      batMesh.rotation.x = Math.PI / 4;
+      this.weaponGroup.add(batMesh);
+    } else {
+      // Assault rifle / default firearm
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.11, 0.52), gunMat);
+      const mag = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.18, 0.09), gunMat);
+      mag.position.set(0, -0.12, 0.06);
+      this.weaponGroup.add(body);
+      this.weaponGroup.add(mag);
+    }
+  }
+
+  _buildNameplate() {
+    const container = document.getElementById('player-nameplates-container');
+    if (!container) return;
+
+    this.nameplateEl = document.createElement('div');
+    this.nameplateEl.className = 'player-nameplate';
+    this.nameplateEl.innerHTML = `
+      <div class="pnp-name">${this.name}</div>
+      <div class="pnp-bar-frame">
+        <div class="pnp-bar-fill" style="width: 100%;"></div>
+      </div>
+    `;
+    container.appendChild(this.nameplateEl);
+    this.nameplateFill = this.nameplateEl.querySelector('.pnp-bar-fill');
+  }
+
+  update(dt) {
+    if (!this.alive) {
+      this._updateRagdoll(dt);
+      return;
+    }
+
+    // Smooth position & rotation lerp
+    this.group.position.lerp(this.targetPos, Math.min(1, dt * 16));
+    
+    // Smooth yaw rotation
+    let diffYaw = this.targetYaw - this.group.rotation.y;
+    while (diffYaw < -Math.PI) diffYaw += Math.PI * 2;
+    while (diffYaw > Math.PI) diffYaw -= Math.PI * 2;
+    this.group.rotation.y += diffYaw * Math.min(1, dt * 14);
+
+    // Calculate motion speed for leg animation
+    const moveDist = this.group.position.distanceTo(this.targetPos);
+    const isMoving = moveDist > 0.03;
+
+    if (isMoving) {
+      const t = clock.getElapsedTime() * (this.isSprint ? 14 : 9) + this.bobPhase;
+      const swing = Math.sin(t) * 0.45;
+      this.leftLeg.rotation.x = swing;
+      this.rightLeg.rotation.x = -swing;
+      this.leftArm.rotation.x = -swing * 0.4;
+      this.rightArm.rotation.x = swing * 0.4 - 0.35;
+    } else {
+      this.leftLeg.rotation.x *= Math.max(0, 1 - dt * 12);
+      this.rightLeg.rotation.x *= Math.max(0, 1 - dt * 12);
+      this.leftArm.rotation.x = -0.2;
+      this.rightArm.rotation.x = -0.35;
+    }
+
+    // Crouch height adjustment
+    const targetY = this.isCrouch ? 0.65 : 0.85;
+    this.torso.position.y += (targetY - this.torso.position.y) * dt * 10;
+    this.head.position.y = this.torso.position.y + 0.70;
+
+    // Continuous arterial spurts from decapitated neck stump if head was blown off
+    if (this.headDestroyed && this.neckBloodTimer > 0) {
+      this.neckBloodTimer -= dt;
+      this._spurtNeckBlood(dt);
+    }
+
+    this._updateNameplate();
+  }
+
+  _updateNameplate() {
+    if (!this.nameplateEl) return;
+    const worldPos = this.group.position.clone();
+    worldPos.y = (this.headDestroyed ? 1.4 : 1.95) + 0.35;
+
+    const projected = worldPos.project(camera);
+    if (projected.z > 1) {
+      this.nameplateEl.style.display = 'none';
+      return;
+    }
+
+    const sx = (projected.x * 0.5 + 0.5) * window.innerWidth;
+    const sy = (-projected.y * 0.5 + 0.5) * window.innerHeight;
+
+    if (sx < -80 || sx > window.innerWidth + 80 || sy < 0 || sy > window.innerHeight) {
+      this.nameplateEl.style.display = 'none';
+    } else {
+      this.nameplateEl.style.display = 'flex';
+      this.nameplateEl.style.left = sx + 'px';
+      this.nameplateEl.style.top = sy + 'px';
+    }
+  }
+
+  takeDamage(dmg, canDecapitate = false, shotDir = null, hitPoint = null, attackerId = null) {
+    if (!this.alive) return;
+
+    this.hp = Math.max(0, this.hp - dmg);
+    if (this.nameplateFill) {
+      const pct = Math.max(0, (this.hp / this.maxHp) * 100);
+      this.nameplateFill.style.width = pct + '%';
+      if (pct < 35) this.nameplateFill.style.background = '#ff2244';
+      else if (pct < 65) this.nameplateFill.style.background = '#ffaa00';
+    }
+
+    if (this.hp <= 0) {
+      if (canDecapitate && !this.headDestroyed) {
+        this.explodeHead(shotDir, hitPoint);
+      } else {
+        this.die(attackerId, shotDir);
+      }
+    }
+  }
+
+  explodeHead(shotDir, hitPoint) {
+    if (this.headDestroyed) return;
+    this.headDestroyed = true;
+    this.hp = 0;
+    this.neckBloodTimer = 2.8;
+
+    // 1. Instantly hide the intact head & helmet mesh
+    if (this.head) this.head.visible = false;
+
+    // 2. Severed bloody neck stump with shredded meat and central vertebrae bone
+    const stumpMat = new THREE.MeshLambertMaterial({ color: 0x6e0000 });
+    const boneMat = new THREE.MeshLambertMaterial({ color: 0xd8d0c0 });
+    const stump = new THREE.Group();
+
+    const meat = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.15, 10), stumpMat);
+    meat.position.y = 1.38;
+    stump.add(meat);
+
+    const bone = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.17, 8), boneMat);
+    bone.position.y = 1.41;
+    stump.add(bone);
+
+    this.group.add(stump);
+    this.neckStump = stump;
+
+    // 3. Play wet squelching bone crunch & gore explosion SFX
+    playGoreHeadPopSound();
+
+    // 4. Head position in 3D world space
+    const headWorldPos = new THREE.Vector3();
+    this.head.getWorldPosition(headWorldPos);
+    if (headWorldPos.lengthSq() < 0.1) {
+      headWorldPos.copy(this.group.position);
+      headWorldPos.y += 1.55;
+    }
+
+    // 5. Spawn flying skull, flesh, and brain gibs blasted in shot direction
+    const blastDir = shotDir ? shotDir.clone().normalize() : new THREE.Vector3(0, 0, -1);
+    spawnGoreGibs(headWorldPos, blastDir);
+
+    // 6. Spawn massive high-pressure arterial blood fountain & cloud
+    spawnBloodFountain(headWorldPos, blastDir);
+
+    // 7. Initiate corpse collapse
+    this.die(null, blastDir);
+    if (this.ragdoll) {
+      this.ragdoll.groupVelX *= 2.4;
+      this.ragdoll.groupVelZ *= 2.4;
+    }
+  }
+
+  _spurtNeckBlood(dt) {
+    this.spurtCD = (this.spurtCD || 0) - dt;
+    if (this.spurtCD <= 0) {
+      this.spurtCD = 0.06;
+      const pos = new THREE.Vector3();
+      if (this.neckStump) this.neckStump.getWorldPosition(pos);
+      else { pos.copy(this.group.position); pos.y += 1.4; }
+
+      const count = 3 + Math.floor(Math.random() * 3);
+      for (let s = 0; s < count; s++) {
+        const drop = new THREE.Mesh(
+          new THREE.BoxGeometry(0.04, 0.04, 0.04),
+          new THREE.MeshBasicMaterial({ color: 0x8a0303 })
+        );
+        drop.position.copy(pos).add(new THREE.Vector3((Math.random() - 0.5) * 0.1, 0, (Math.random() - 0.5) * 0.1));
+        scene.add(drop);
+
+        bloodFountainParticles.push({
+          mesh: drop,
+          vel: new THREE.Vector3((Math.random() - 0.5) * 2.5, 2.0 + Math.random() * 2.8, (Math.random() - 0.5) * 2.5),
+          gravity: -13.5,
+          life: 0.8,
+          maxLife: 0.8,
+          size: 0.04
+        });
+      }
+    }
+  }
+
+  die(killerId = null, shotDir = null) {
+    if (!this.alive) return;
+    this.alive = false;
+    this.hp = 0;
+    playDeathSound();
+
+    if (this.nameplateEl) this.nameplateEl.style.display = 'none';
+
+    // Ragdoll fall simulation setup
+    const fallDir = shotDir ? shotDir.clone().normalize() : new THREE.Vector3(0, 0, -1);
+    this.ragdoll = {
+      targetAngleX: (Math.random() > 0.5 ? 1 : -1) * (Math.PI / 2),
+      velX: (Math.random() - 0.5) * 3,
+      velZ: (Math.random() - 0.5) * 3,
+      fallPush: fallDir.multiplyScalar(3.5),
+      settled: false,
+      timer: 0
+    };
+  }
+
+  _updateRagdoll(dt) {
+    if (!this.ragdoll || this.ragdoll.settled) return;
+    const r = this.ragdoll;
+    r.timer += dt;
+
+    this.group.rotation.x += (r.targetAngleX - this.group.rotation.x) * dt * 5.0;
+    this.group.position.addScaledVector(r.fallPush, dt);
+    r.fallPush.multiplyScalar(Math.max(0, 1 - dt * 4.5));
+
+    if (r.timer > 2.0) {
+      r.settled = true;
+      this.group.position.y = 0.15;
+    }
+  }
+
+  respawn(x, y, z) {
+    this.hp = 100;
+    this.alive = true;
+    this.headDestroyed = false;
+    if (this.head) this.head.visible = true;
+    if (this.neckStump) {
+      this.group.remove(this.neckStump);
+      this.neckStump = null;
+    }
+    this.group.rotation.set(0, 0, 0);
+    this.group.position.set(x, 0, z);
+    this.targetPos.set(x, 1.65, z);
+    this.ragdoll = null;
+    if (this.nameplateEl) {
+      this.nameplateEl.style.display = 'flex';
+      if (this.nameplateFill) {
+        this.nameplateFill.style.width = '100%';
+        this.nameplateFill.style.background = 'linear-gradient(90deg, #00ff88, #00cc66)';
+      }
+    }
+  }
+
+  destroy() {
+    scene.remove(this.group);
+    if (this.nameplateEl && this.nameplateEl.parentNode) {
+      this.nameplateEl.parentNode.removeChild(this.nameplateEl);
+    }
+    remotePlayers.delete(this.id);
+    const idx = enemies.indexOf(this);
+    if (idx !== -1) enemies.splice(idx, 1);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  NETWORK MANAGER (PEERJS CLOUD RELAY + SOCKET.IO ADAPTER)
+// ════════════════════════════════════════════════════════════
+class NetworkManager {
+  constructor() {
+    this.socket = null;
+    this.peer = null;
+    this.connections = new Map(); // peerId -> DataConnection
+    this.isHost = false;
+    this.updateTimer = 0;
+    this.mode = 'none'; // 'socket' | 'peer'
+    this.roster = [];
+  }
+
+  connect(playerName, roomId = 'GLOBAL-PVP') {
+    localPlayerName = playerName || 'Operator_' + Math.floor(Math.random() * 899 + 100);
+    currentRoomId = (roomId && roomId.trim()) ? roomId.trim().toUpperCase() : 'GLOBAL-PVP';
+
+    const netStatus = document.getElementById('network-status-text');
+    if (netStatus) netStatus.textContent = 'CONNECTING...';
+    const lbRoom = document.getElementById('lb-room-display');
+    if (lbRoom) lbRoom.textContent = 'ROOM: ' + currentRoomId;
+
+    // 1. First try connecting to dedicated Socket.IO server if running
+    if (typeof io !== 'undefined') {
+      try {
+        const socketUrl = window.location.origin.includes('http') ? window.location.origin : 'http://localhost:3000';
+        this.socket = io(socketUrl, { timeout: 3000, reconnectionAttempts: 2 });
+
+        this.socket.on('connect', () => {
+          this.mode = 'socket';
+          localPlayerId = this.socket.id;
+          if (netStatus) netStatus.textContent = 'SERVER: ONLINE';
+          console.log('[★] Connected to dedicated server:', this.socket.id);
+
+          this.socket.emit('join_game', {
+            name: localPlayerName,
+            weaponId: cw() ? cw().id : 'rifle'
+          });
+
+          this._setupSocketListeners();
+        });
+
+        this.socket.on('connect_error', () => {
+          if (this.mode !== 'socket') {
+            console.log('[!] Dedicated server not active, starting PeerJS WebRTC Cloud Broker...');
+            this._startPeerJS();
+          }
+        });
+        return;
+      } catch (err) {
+        console.warn('Socket connection error, falling back to PeerJS', err);
+      }
+    }
+
+    // 2. Fallback to free PeerJS WebRTC Cloud Broker
+    this._startPeerJS();
+  }
+
+  _startPeerJS() {
+    if (typeof Peer === 'undefined') {
+      console.warn('PeerJS library not loaded, running in local bot/sandbox mode.');
+      const netStatus = document.getElementById('network-status-text');
+      if (netStatus) netStatus.textContent = 'OFFLINE ARENA';
+      this._spawnOfflineBots();
+      return;
+    }
+
+    this.mode = 'peer';
+    // Clean room name
+    const sanitizedRoom = 'DZ_' + currentRoomId.replace(/[^A-Za-z0-9]/g, '');
+    const myPeerId = sanitizedRoom + '_' + Math.random().toString(36).substring(2, 8);
+    localPlayerId = myPeerId;
+
+    this.peer = new Peer(myPeerId, {
+      host: '0.peerjs.com',
+      port: 443,
+      path: '/',
+      secure: true,
+      debug: 1
+    });
+
+    this.peer.on('open', (id) => {
+      const netStatus = document.getElementById('network-status-text');
+      if (netStatus) netStatus.textContent = 'P2P CLOUD: CONNECTED';
+      console.log('[★] PeerJS Cloud Ready with ID:', id);
+
+      // Check if host peer exists or if we should be host
+      const hostPeerId = sanitizedRoom + '_HOST';
+      if (myPeerId !== hostPeerId) {
+        const conn = this.peer.connect(hostPeerId, { reliable: false });
+        this._setupPeerConnection(conn);
+      }
+
+      this._updateLeaderboardLocal();
+    });
+
+    this.peer.on('connection', (conn) => {
+      this._setupPeerConnection(conn);
+    });
+
+    this.peer.on('error', (err) => {
+      console.warn('PeerJS broker note:', err.type);
+      const netStatus = document.getElementById('network-status-text');
+      if (netStatus) netStatus.textContent = 'P2P CLOUD READY';
+    });
+  }
+
+  _setupSocketListeners() {
+    this.socket.on('init_self', (data) => {
+      localPlayerId = data.id;
+      if (data.spawn) {
+        camera.position.set(data.spawn.x, player.eyeHeight, data.spawn.z);
+      }
+      if (data.players) {
+        data.players.forEach(p => {
+          if (p.id !== localPlayerId && !remotePlayers.has(p.id)) {
+            new RemotePlayer(p.id, p.name, p.x, p.z);
+          }
+        });
+      }
+    });
+
+    this.socket.on('player_joined', (p) => {
+      if (p.id !== localPlayerId && !remotePlayers.has(p.id)) {
+        new RemotePlayer(p.id, p.name, p.x, p.z);
+        addKillFeedItem('SYSTEM', `${p.name} deployed into the arena`, null, false, false);
+      }
+    });
+
+    this.socket.on('sync_state', (snapshot) => {
+      snapshot.forEach(p => {
+        if (p.id === localPlayerId) return;
+        let rp = remotePlayers.get(p.id);
+        if (!rp) {
+          rp = new RemotePlayer(p.id, p.name || 'Operator', p.x, p.z);
+        }
+        rp.targetPos.set(p.x, p.y - player.eyeHeight, p.z);
+        rp.targetYaw = p.yaw;
+        rp.targetPitch = p.pitch;
+        rp.isCrouch = p.isCrouch;
+        rp.isSprint = p.isSprint;
+        rp.hp = p.health;
+        if (rp.weaponId !== p.weaponId) {
+          rp.weaponId = p.weaponId;
+          rp._attachWeaponModel(p.weaponId);
+        }
+      });
+    });
+
+    this.socket.on('player_shot', (data) => {
+      const rp = remotePlayers.get(data.id);
+      if (rp) {
+        playGunshot();
+        if (data.origin && data.dir) {
+          spawnPlayerBullet(data.weaponId || 'rifle', new THREE.Vector3(data.origin.x, data.origin.y, data.origin.z), new THREE.Vector3(data.dir.x, data.dir.y, data.dir.z), 50, null, null, false);
+        }
+      }
+    });
+
+    this.socket.on('player_damaged', (data) => {
+      if (data.targetId === localPlayerId) {
+        if (!isGodMode && respawnInvulnerableTimer <= 0) {
+          player.health = Math.max(0, player.health - data.damage);
+          showDamageOverlay();
+          updateHealthHUD();
+          playHitSound();
+
+          if (data.canDecapitate) {
+            playGoreHeadPopSound();
+            spawnBloodFountain(camera.position, data.shotDir || new THREE.Vector3(0, 0, -1));
+          }
+
+          if (player.health <= 0 && player.alive) {
+            triggerLocalDeath(data.attackerId, data.attackerName, data.weaponId, data.isHeadshot, data.canDecapitate);
+          }
+        }
+      } else {
+        const rp = remotePlayers.get(data.targetId);
+        if (rp) {
+          rp.takeDamage(data.damage, data.canDecapitate, data.shotDir, data.hitPoint, data.attackerId);
+        }
+      }
+    });
+
+    this.socket.on('player_killed', (killInfo) => {
+      addKillFeedItem(killInfo.killerName, killInfo.victimName, killInfo.weaponId, killInfo.isHeadshot, killInfo.canDecapitate);
+
+      if (killInfo.killerId === localPlayerId) {
+        localKills++;
+        localScore += killInfo.isHeadshot ? 150 : 100;
+        document.getElementById('kills').textContent = localKills;
+      }
+    });
+
+    this.socket.on('player_respawned', (data) => {
+      if (data.id === localPlayerId) {
+        camera.position.set(data.x, player.eyeHeight, data.z);
+        player.health = 100;
+        player.alive = true;
+        updateHealthHUD();
+      } else {
+        const rp = remotePlayers.get(data.id);
+        if (rp) rp.respawn(data.x, data.y, data.z);
+      }
+    });
+
+    this.socket.on('leaderboard_update', (board) => {
+      updateLeaderboardUI(board);
+    });
+
+    this.socket.on('player_left', (id) => {
+      const rp = remotePlayers.get(id);
+      if (rp) {
+        addKillFeedItem('SYSTEM', `${rp.name} extracted`, null, false, false);
+        rp.destroy();
+      }
+    });
+  }
+
+  _setupPeerConnection(conn) {
+    conn.on('open', () => {
+      this.connections.set(conn.peer, conn);
+      conn.send({
+        type: 'greet',
+        id: localPlayerId,
+        name: localPlayerName,
+        pos: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+        weaponId: cw() ? cw().id : 'rifle'
+      });
+    });
+
+    conn.on('data', (msg) => {
+      this._handlePeerMessage(msg);
+    });
+
+    conn.on('close', () => {
+      this.connections.delete(conn.peer);
+      const rp = remotePlayers.get(conn.peer);
+      if (rp) rp.destroy();
+    });
+  }
+
+  _handlePeerMessage(msg) {
+    if (!msg || !msg.type) return;
+
+    if (msg.type === 'greet') {
+      if (!remotePlayers.has(msg.id)) {
+        new RemotePlayer(msg.id, msg.name, msg.pos.x, msg.pos.z);
+        addKillFeedItem('SYSTEM', `${msg.name} connected via P2P`, null, false, false);
+      }
+    } else if (msg.type === 'state') {
+      let rp = remotePlayers.get(msg.id);
+      if (!rp) {
+        rp = new RemotePlayer(msg.id, msg.name, msg.x, msg.z);
+      }
+      rp.targetPos.set(msg.x, msg.y - player.eyeHeight, msg.z);
+      rp.targetYaw = msg.yaw;
+      rp.targetPitch = msg.pitch;
+      rp.isCrouch = msg.isCrouch;
+      rp.isSprint = msg.isSprint;
+      rp.hp = msg.health;
+      if (rp.weaponId !== msg.weaponId) {
+        rp.weaponId = msg.weaponId;
+        rp._attachWeaponModel(msg.weaponId);
+      }
+    } else if (msg.type === 'shoot') {
+      const rp = remotePlayers.get(msg.id);
+      if (rp) {
+        playGunshot();
+        if (msg.origin && msg.dir) {
+          spawnPlayerBullet(msg.weaponId || 'rifle', new THREE.Vector3(msg.origin.x, msg.origin.y, msg.origin.z), new THREE.Vector3(msg.dir.x, msg.dir.y, msg.dir.z), 50, null, null, false);
+        }
+      }
+    } else if (msg.type === 'hit') {
+      if (msg.targetId === localPlayerId) {
+        if (!isGodMode && respawnInvulnerableTimer <= 0) {
+          player.health = Math.max(0, player.health - msg.damage);
+          showDamageOverlay();
+          updateHealthHUD();
+          playHitSound();
+
+          if (msg.canDecapitate) {
+            playGoreHeadPopSound();
+            spawnBloodFountain(camera.position, msg.shotDir || new THREE.Vector3(0, 0, -1));
+          }
+
+          if (player.health <= 0 && player.alive) {
+            triggerLocalDeath(msg.attackerId, msg.attackerName, msg.weaponId, msg.isHeadshot, msg.canDecapitate);
+            this.broadcast({
+              type: 'kill',
+              killerId: msg.attackerId,
+              killerName: msg.attackerName,
+              victimId: localPlayerId,
+              victimName: localPlayerName,
+              weaponId: msg.weaponId,
+              isHeadshot: msg.isHeadshot,
+              canDecapitate: msg.canDecapitate
+            });
+          }
+        }
+      } else {
+        const rp = remotePlayers.get(msg.targetId);
+        if (rp) rp.takeDamage(msg.damage, msg.canDecapitate, msg.shotDir, msg.hitPoint, msg.attackerId);
+      }
+    } else if (msg.type === 'kill') {
+      addKillFeedItem(msg.killerName, msg.victimName, msg.weaponId, msg.isHeadshot, msg.canDecapitate);
+      if (msg.killerId === localPlayerId) {
+        localKills++;
+        localScore += msg.isHeadshot ? 150 : 100;
+        document.getElementById('kills').textContent = localKills;
+      }
+      this._updateLeaderboardLocal();
+    }
+  }
+
+  broadcast(data) {
+    if (this.mode === 'socket' && this.socket) {
+      // Handled via custom socket events
+    } else if (this.mode === 'peer') {
+      this.connections.forEach(conn => {
+        if (conn.open) conn.send(data);
+      });
+    }
+  }
+
+  sendUpdate(dt) {
+    this.updateTimer += dt;
+    if (this.updateTimer < 0.04) return; // 25 updates/sec
+    this.updateTimer = 0;
+
+    const statePayload = {
+      id: localPlayerId,
+      name: localPlayerName,
+      x: camera.position.x,
+      y: camera.position.y,
+      z: camera.position.z,
+      yaw: player.yaw,
+      pitch: player.pitch,
+      weaponId: cw() ? cw().id : 'rifle',
+      health: player.health,
+      isCrouch: keys['ControlLeft'],
+      isSprint: keys['ShiftLeft'],
+      isShooting: mouseDown,
+      isReloading: cw() ? cw().isReloading : false
+    };
+
+    if (this.mode === 'socket' && this.socket && this.socket.connected) {
+      this.socket.emit('player_update', statePayload);
+    } else if (this.mode === 'peer') {
+      statePayload.type = 'state';
+      this.broadcast(statePayload);
+    }
+  }
+
+  sendShoot(shootData) {
+    if (this.mode === 'socket' && this.socket && this.socket.connected) {
+      this.socket.emit('player_shoot', shootData);
+    } else if (this.mode === 'peer') {
+      shootData.type = 'shoot';
+      shootData.id = localPlayerId;
+      this.broadcast(shootData);
+    }
+  }
+
+  sendHit(hitData) {
+    hitData.attackerId = localPlayerId;
+    hitData.attackerName = localPlayerName;
+
+    if (this.mode === 'socket' && this.socket && this.socket.connected) {
+      this.socket.emit('hit_player', hitData);
+    } else if (this.mode === 'peer') {
+      hitData.type = 'hit';
+      this.broadcast(hitData);
+    }
+  }
+
+  requestRespawn() {
+    if (this.mode === 'socket' && this.socket && this.socket.connected) {
+      this.socket.emit('request_respawn');
+    } else {
+      const sp = getPvPSpawnPoint();
+      camera.position.set(sp.x, player.eyeHeight, sp.z);
+      player.health = 100;
+      player.alive = true;
+      updateHealthHUD();
+    }
+  }
+
+  _updateLeaderboardLocal() {
+    const roster = [
+      {
+        id: localPlayerId,
+        name: localPlayerName,
+        kills: localKills,
+        deaths: localDeaths,
+        kd: (localDeaths === 0 ? localKills : (localKills / localDeaths)).toFixed(2),
+        score: localScore,
+        ping: localPing
+      }
+    ];
+
+    remotePlayers.forEach(rp => {
+      roster.push({
+        id: rp.id,
+        name: rp.name,
+        kills: rp.kills || 0,
+        deaths: rp.deaths || 0,
+        kd: '1.00',
+        score: (rp.kills || 0) * 100,
+        ping: 25
+      });
+    });
+
+    roster.sort((a, b) => b.kills - a.kills || b.score - a.score);
+    updateLeaderboardUI(roster);
+  }
+
+  _spawnOfflineBots() {
+    for (let i = 0; i < 3; i++) {
+      const sp = getPvPSpawnPoint();
+      const bot = new RemotePlayer('bot_' + i, ['Viper', 'Ghost', 'Spectre'][i], sp.x, sp.z);
+      bot.weaponId = ['shotgun', 'rifle', 'sniper'][i];
+      bot._attachWeaponModel(bot.weaponId);
+    }
+    this._updateLeaderboardLocal();
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  LEADERBOARD UI LOGIC (TAB POPUP TOGGLE)
+// ════════════════════════════════════════════════════════════
+function toggleLeaderboard(forceState = null) {
+  const overlay = document.getElementById('leaderboard-overlay');
+  if (!overlay) return;
+
+  if (forceState !== null) {
+    isLeaderboardOpen = forceState;
+  } else {
+    isLeaderboardOpen = !isLeaderboardOpen;
+  }
+
+  if (isLeaderboardOpen) {
+    overlay.classList.add('visible');
+    if (networkManager) networkManager._updateLeaderboardLocal();
+  } else {
+    overlay.classList.remove('visible');
+  }
+}
+
+function updateLeaderboardUI(roster) {
+  const tbody = document.getElementById('leaderboard-tbody');
+  const countEl = document.getElementById('lb-player-count');
+  const enemyNumEl = document.getElementById('enemy-num');
+  if (!tbody) return;
+
+  if (countEl) countEl.textContent = `${roster.length} COMBATANTS`;
+  if (enemyNumEl) enemyNumEl.textContent = roster.length;
+
+  tbody.innerHTML = '';
+  roster.forEach((playerRow, idx) => {
+    const isMe = playerRow.id === localPlayerId;
+    const rank = idx + 1;
+    let rankBadge = `<span class="lb-rank-badge">${rank}</span>`;
+    if (rank === 1) rankBadge = `<span class="lb-rank-badge lb-rank-1">🥇 1</span>`;
+    else if (rank === 2) rankBadge = `<span class="lb-rank-badge lb-rank-2">🥈 2</span>`;
+    else if (rank === 3) rankBadge = `<span class="lb-rank-badge lb-rank-3">🥉 3</span>`;
+
+    const tr = document.createElement('tr');
+    tr.className = `lb-row ${isMe ? 'is-me' : ''}`;
+    tr.innerHTML = `
+      <td>${rankBadge}</td>
+      <td>
+        <div class="lb-player-name">
+          <span>${playerRow.name}</span>
+          ${isMe ? '<span class="lb-you-badge">YOU</span>' : ''}
+        </div>
+      </td>
+      <td style="text-align: center; color: #ffbf44; font-weight: 700;">${playerRow.score || 0}</td>
+      <td style="text-align: center; color: #00ff88; font-weight: 700;">${playerRow.kills || 0}</td>
+      <td style="text-align: center; color: #ff4466;">${playerRow.deaths || 0}</td>
+      <td style="text-align: center; font-weight: 600;">${playerRow.kd || '0.00'}</td>
+      <td style="text-align: center; color: ${playerRow.ping < 50 ? '#00ff88' : '#ffaa00'}; font-size: 0.8rem;">${playerRow.ping || 20}ms</td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+// ════════════════════════════════════════════════════════════
+//  LIVE KILL FEED (TOP-RIGHT HUD)
+// ════════════════════════════════════════════════════════════
+function addKillFeedItem(killerName, victimName, weaponId, isHeadshot, canDecapitate) {
+  const container = document.getElementById('killfeed-container');
+  if (!container) return;
+
+  const item = document.createElement('div');
+  item.className = `killfeed-item ${isHeadshot || canDecapitate ? 'headshot-kill' : ''}`;
+
+  let weaponIcon = '🔫';
+  if (weaponId === 'shotgun') weaponIcon = '💥';
+  else if (weaponId === 'sniper') weaponIcon = '🎯';
+  else if (weaponId === 'bat') weaponIcon = '🏏';
+
+  let tag = '';
+  if (canDecapitate) {
+    tag = `<span class="kf-headshot-icon"> [HEAD EXPLODED]</span>`;
+  } else if (isHeadshot) {
+    tag = `<span class="kf-headshot-icon"> [HEADSHOT]</span>`;
+  }
+
+  item.innerHTML = `
+    <span class="kf-killer">${killerName}</span>
+    <span class="kf-weapon-icon">${weaponIcon}</span>
+    ${tag}
+    <span style="color: var(--text-dim);">➔</span>
+    <span class="kf-victim">${victimName}</span>
+  `;
+
+  container.appendChild(item);
+
+  setTimeout(() => {
+    item.style.opacity = '0';
+    item.style.transform = 'translateX(20px)';
+    item.style.transition = 'all 0.3s ease';
+    setTimeout(() => {
+      if (item.parentNode) item.parentNode.removeChild(item);
+    }, 300);
+  }, 4200);
+}
+
+// ════════════════════════════════════════════════════════════
+//  KILLCAM SYSTEM (KILLER PERSPECTIVE REPLAY & RESPAWN)
+// ════════════════════════════════════════════════════════════
+function triggerLocalDeath(killerId, killerName, weaponId, isHeadshot, canDecapitate) {
+  player.alive = false;
+  player.health = 0;
+  localDeaths++;
+  const dHud = document.getElementById('deaths-hud');
+  if (dHud) dHud.textContent = localDeaths;
+
+  let killerPos = new THREE.Vector3(0, 1.65, 0);
+  let killerHp = 100;
+  const killer = remotePlayers.get(killerId);
+  if (killer) {
+    killerPos.copy(killer.group.position);
+    killerHp = killer.hp;
+  }
+
+  const dist = camera.position.distanceTo(killerPos).toFixed(1);
+
+  startKillcam({
+    killerId,
+    killerName: killerName || (killer ? killer.name : 'RIVAL OPERATOR'),
+    killerHp,
+    weaponId: weaponId || 'rifle',
+    distance: dist + 'm',
+    isHeadshot: !!isHeadshot,
+    canDecapitate: !!canDecapitate
+  });
+}
+
+function startKillcam(killData) {
+  killcamState.active = true;
+  killcamState.timer = killcamState.maxDuration;
+  killcamState.killerId = killData.killerId;
+  killcamState.killerName = killData.killerName;
+  killcamState.killerHp = killData.killerHp;
+  killcamState.weaponId = killData.weaponId;
+  killcamState.distance = killData.distance;
+  killcamState.isHeadshot = killData.isHeadshot;
+  killcamState.canDecapitate = killData.canDecapitate;
+  killcamState.orbitAngle = 0;
+
+  const kNameEl = document.getElementById('kc-killer-name');
+  if (kNameEl) kNameEl.textContent = killcamState.killerName;
+  const kHpEl = document.getElementById('kc-killer-hp');
+  if (kHpEl) kHpEl.textContent = Math.ceil(killcamState.killerHp) + ' HP';
+  const kWeapEl = document.getElementById('kc-weapon-name');
+  if (kWeapEl) kWeapEl.textContent = (killcamState.weaponId || 'WEAPON').toUpperCase();
+  const kDistEl = document.getElementById('kc-distance');
+  if (kDistEl) kDistEl.textContent = killcamState.distance;
+
+  const goreBadge = document.getElementById('kc-gore-badge');
+  if (goreBadge) {
+    if (killcamState.canDecapitate) {
+      goreBadge.classList.remove('hidden');
+    } else {
+      goreBadge.classList.add('hidden');
+    }
+  }
+
+  const overlay = document.getElementById('killcam-overlay');
+  if (overlay) overlay.classList.add('active');
+
+  if (gunGroup) gunGroup.visible = false;
+}
+
+function updateKillcam(dt) {
+  if (!killcamState.active) return;
+
+  killcamState.timer -= dt;
+  const cd = Math.max(1, Math.ceil(killcamState.timer));
+  const cdEl = document.getElementById('kc-countdown');
+  if (cdEl) cdEl.textContent = `RESPAWNING IN ${cd}...`;
+
+  const killer = remotePlayers.get(killcamState.killerId);
+  if (killer && killer.group) {
+    killcamState.orbitAngle += dt * 0.4;
+    const kPos = killer.group.position;
+    const camOffset = new THREE.Vector3(
+      Math.sin(killer.group.rotation.y + killcamState.orbitAngle) * 3.2,
+      1.8,
+      Math.cos(killer.group.rotation.y + killcamState.orbitAngle) * 3.2
+    );
+    camera.position.lerp(kPos.clone().add(camOffset), Math.min(1, dt * 10));
+    camera.lookAt(kPos.x, kPos.y + 1.2, kPos.z);
+  }
+
+  if (killcamState.timer <= 0) {
+    endKillcamAndRespawn();
+  }
+}
+
+function endKillcamAndRespawn() {
+  killcamState.active = false;
+  const overlay = document.getElementById('killcam-overlay');
+  if (overlay) overlay.classList.remove('active');
+
+  if (networkManager) {
+    networkManager.requestRespawn();
+  } else {
+    const sp = getPvPSpawnPoint();
+    camera.position.set(sp.x, player.eyeHeight, sp.z);
+  }
+
+  player.health = 100;
+  player.alive = true;
+  respawnInvulnerableTimer = 2.0;
+
+  WEAPONS.forEach(w => {
+    if (!w.melee) {
+      w.ammo = w.maxAmmo;
+      w.reserveAmmo = WEAPON_DB[w.id].reserveAmmo;
+    }
+  });
+
+  if (gunGroup) gunGroup.visible = true;
+  updateHealthHUD();
+  updateWeaponHUD();
+  document.getElementById('reload-indicator').classList.add('hidden');
+}
+
 // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
 //  ENEMY CLASS
 // Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
@@ -3925,33 +5059,51 @@ function performBatSwing(isCharged) {
   batState.isCharging = false;
   batState.chargeTime = 0;
 
-  // Sound: weak = whoosh, charged = whoosh + clang
   playPanSwing(isCharged);
 
-  // Hitscan Ã¢â‚¬â€ charged has longer reach
   raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
   const targets = [];
-  enemies.forEach(e => {
-    if (e.alive) e.group.traverse(c => { if (c.isMesh) targets.push(c); });
+  remotePlayers.forEach(p => {
+    if (p.alive) p.group.traverse(c => { if (c.isMesh) targets.push(c); });
   });
+
   const intersects = raycaster.intersectObjects(targets, false);
   const range = isCharged ? 3.2 : 2.2;
   if (intersects.length > 0 && intersects[0].distance < range) {
     const hitObj = intersects[0].object;
-    for (const enemy of enemies) {
-      if (!enemy.alive) continue;
+    for (const [id, rp] of remotePlayers.entries()) {
+      if (!rp.alive) continue;
       let matched = false;
-      enemy.group.traverse(c => { if (c === hitObj) matched = true; });
+      rp.group.traverse(c => { if (c === hitObj) matched = true; });
       if (matched) {
         const hitPt = intersects[0].point.clone();
         const swingDir = camera.getWorldDirection(new THREE.Vector3());
-        // Only shotgun can decapitate heads - bat deals heavy blunt damage with head intact
-        enemy.takeDamage(damage, false, swingDir, hitPt);
+        rp.takeDamage(damage, false, swingDir, hitPt, localPlayerId);
+        if (networkManager) {
+          networkManager.sendHit({
+            targetId: rp.id,
+            damage: damage,
+            hitPoint: hitPt,
+            shotDir: swingDir,
+            canDecapitate: false,
+            isHeadshot: false,
+            weaponId: 'bat'
+          });
+        }
         showHitMarker();
         shakeIntensity = isCharged ? 0.22 : 0.08;
         break;
       }
     }
+  }
+}'
+
+# 2. Update playerShoot targets to target remotePlayers and broadcast shots & hits
+$content = $content -replace '(?s)const targets = \[\];\s*enemies\.forEach\(e => \{.*?if \(e\.alive\) e\.group\.traverse\(c => \{ if \(c\.isMesh\) targets\.push\(c\); \}\);\s*\}\);', @'
+  const targets = [];
+  remotePlayers.forEach(p => {
+    if (p.alive) p.group.traverse(c => { if (c.isMesh) targets.push(c); });
+  });
   }
 }
 
@@ -4146,15 +5298,15 @@ function playerShoot() {
 
     if (enemyIntersects.length > 0 && enemyIntersects[0].distance < closestWallDist) {
       const hitObj = enemyIntersects[0].object;
-      for (const enemy of enemies) {
-        if (!enemy.alive) continue;
+            for (const [id, rp] of remotePlayers.entries()) {
+        if (!rp.alive) continue;
         let matched = false;
-        enemy.group.traverse(c => { if (c === hitObj) matched = true; });
+        rp.group.traverse(c => { if (c === hitObj) matched = true; });
         if (matched) {
-          hitEnemy = enemy;
+          hitEnemy = rp;
           enemyHitDist = enemyIntersects[0].distance;
           enemyHitPoint = enemyIntersects[0].point.clone();
-          isHeadshot = enemyHitPoint.y > 1.3;
+          isHeadshot = enemyHitPoint.y > (rp.group.position.y + 1.35);
           break;
         }
       }
@@ -4196,9 +5348,21 @@ function playerShoot() {
       if (canDecapitate && !hitEnemy.headDestroyed) {
         hitEnemy.explodeHead(shotDir, enemyHitPoint);
       }
-      hitEnemy.takeDamage(dmg, canDecapitate, shotDir, enemyHitPoint);
+            hitEnemy.takeDamage(dmg, canDecapitate, shotDir, enemyHitPoint, localPlayerId);
       showHitMarker();
       playHitSound();
+
+      if (networkManager && hitEnemy.id) {
+        networkManager.sendHit({
+          targetId: hitEnemy.id,
+          damage: dmg,
+          canDecapitate: canDecapitate,
+          isHeadshot: isHeadshot,
+          hitPoint: enemyHitPoint,
+          shotDir: shotDir,
+          weaponId: w.id
+        });
+      }
     } else if (wallHitPoint) {
       targetDist = muzzleWorldPos.distanceTo(wallHitPoint);
       targetPoint = wallHitPoint;
@@ -4210,6 +5374,15 @@ function playerShoot() {
     const bulletFlightDir = targetPoint ? targetPoint.clone().sub(bulletMuzzlePos).normalize() : shotDir;
     const bulletDist = targetPoint ? bulletMuzzlePos.distanceTo(targetPoint) : targetDist;
     spawnPlayerBullet(w.id, bulletMuzzlePos, bulletFlightDir, bulletDist, targetPoint, targetNormal, isEnemyHit);
+  }
+
+    if (networkManager) {
+    networkManager.sendShoot({
+      weaponId: w.id,
+      origin: muzzleWorldPos,
+      dir: baseDir,
+      targetPoint: null
+    });
   }
 
   // Start shotgun pump animation
@@ -4510,7 +5683,11 @@ function setupInput() {
   document.addEventListener('keydown', e => {
     keys[e.code] = true;
     if (gameState === 'playing') {
-      if (e.code === 'KeyR') startReload();
+            if (e.code === 'KeyR') startReload();
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        toggleLeaderboard();
+      }
     if (e.code === 'Backquote' || e.code === 'F2') openAdminPanel();
       if (e.code === 'Digit1') switchWeapon(0);
       if (e.code === 'Digit2') switchWeapon(1);
@@ -5269,7 +6446,30 @@ function startGame() {
     document.getElementById(id).classList.add('hidden');
   });
 
-  spawnWave();
+    // Read Operator Codename & Room
+  const nameInp = document.getElementById('player-name-input');
+  const customName = (nameInp && nameInp.value) ? nameInp.value.trim() : 'Operator';
+  const roomInp = document.getElementById('room-code-input');
+  const customRoom = (roomInp && roomInp.value) ? roomInp.value.trim() : 'GLOBAL-PVP';
+
+  // Initialize Network Manager
+  if (!networkManager) {
+    networkManager = new NetworkManager();
+  }
+  networkManager.connect(customName, customRoom);
+
+  // Tactical Arena Spawn Position
+  const spawnPt = getPvPSpawnPoint();
+  camera.position.set(spawnPt.x, player.eyeHeight, spawnPt.z);
+  camera.rotation.set(0, 0, 0);
+
+  localKills = 0;
+  localDeaths = 0;
+  localScore = 0;
+  document.getElementById('kills').textContent = '0';
+  const dHud = document.getElementById('deaths-hud');
+  if (dHud) dHud.textContent = '0';
+
   gameState = 'playing';
 }
 
@@ -5391,8 +6591,31 @@ function checkWaveComplete() {
       updateHealthHUD();
       updateWeaponHUD();
 
-      spawnWave();
-      gameState = 'playing';
+        // Read Operator Codename & Room
+  const nameInp = document.getElementById('player-name-input');
+  const customName = (nameInp && nameInp.value) ? nameInp.value.trim() : 'Operator';
+  const roomInp = document.getElementById('room-code-input');
+  const customRoom = (roomInp && roomInp.value) ? roomInp.value.trim() : 'GLOBAL-PVP';
+
+  // Initialize Network Manager
+  if (!networkManager) {
+    networkManager = new NetworkManager();
+  }
+  networkManager.connect(customName, customRoom);
+
+  // Tactical Arena Spawn Position
+  const spawnPt = getPvPSpawnPoint();
+  camera.position.set(spawnPt.x, player.eyeHeight, spawnPt.z);
+  camera.rotation.set(0, 0, 0);
+
+  localKills = 0;
+  localDeaths = 0;
+  localScore = 0;
+  document.getElementById('kills').textContent = '0';
+  const dHud = document.getElementById('deaths-hud');
+  if (dHud) dHud.textContent = '0';
+
+  gameState = 'playing';
       if (!isMobile) document.getElementById('game-canvas').requestPointerLock();
     }
   }, 1000);
@@ -6536,18 +7759,30 @@ function updateBulletHoles(dt) {
 // â”€â”€â”€ MAIN GAME LOOP â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function gameLoop() {
   requestAnimationFrame(gameLoop);
-  const dt = Math.min(clock.getDelta(), 0.05); // cap at 50 ms to prevent spiral-of-death
+  const dt = Math.min(clock.getDelta(), 0.05);
 
   if (gameState === 'playing' || gameState === 'wavecomplete' || gameState === 'gameover') {
-    updatePlayer(dt);
-
-    let alive = 0;
-    enemies.forEach(e => { e.update(dt); if (e.alive) alive++; });
-
-    if (gameState === 'playing') {
-      document.getElementById('enemy-num').textContent = alive;
-      checkWaveComplete();
+    if (respawnInvulnerableTimer > 0) {
+      respawnInvulnerableTimer -= dt;
     }
+
+    if (killcamState.active) {
+      updateKillcam(dt);
+    } else if (player.alive) {
+      updatePlayer(dt);
+    }
+
+    // Network Sync
+    if (networkManager && gameState === 'playing') {
+      networkManager.sendUpdate(dt);
+    }
+
+    // Update Remote Players
+    remotePlayers.forEach(rp => rp.update(dt));
+
+    const totalCombatants = remotePlayers.size + 1;
+    const enemyNumEl = document.getElementById('enemy-num');
+    if (enemyNumEl) enemyNumEl.textContent = totalCombatants;
 
     updateProjectiles(dt);
     updatePlayerBullets(dt);
@@ -6835,6 +8070,31 @@ function init() {
   // Input
   setupInput();
   setupAdminEventListeners();
+
+    // HUD Leaderboard Tab Button & Room Generator
+  const hudTabBtn = document.getElementById('hud-tab-btn');
+  if (hudTabBtn) {
+    hudTabBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleLeaderboard();
+    });
+  }
+
+  const btnCreateRoom = document.getElementById('btn-create-room');
+  if (btnCreateRoom) {
+    btnCreateRoom.addEventListener('click', () => {
+      const randomCode = 'DZ' + Math.floor(Math.random() * 899 + 100);
+      const rInp = document.getElementById('room-code-input');
+      if (rInp) rInp.value = randomCode;
+    });
+  }
+
+  const lbOverlay = document.getElementById('leaderboard-overlay');
+  if (lbOverlay) {
+    lbOverlay.addEventListener('click', (e) => {
+      if (e.target === lbOverlay) toggleLeaderboard(false);
+    });
+  }
 
   // Resize handler
   window.addEventListener('resize', () => {
