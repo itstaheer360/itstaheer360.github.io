@@ -97,6 +97,11 @@ const player = {
   slideTimer: 0,
   slideCooldown: 0,
   slideDir: new THREE.Vector3(),
+  slideType: 'none', // 'none' | 'front' | 'back'
+  lastSlideType: 'front',
+  slideAnimBlend: 0,
+  camRoll: 0,
+  camSlidePitch: 0,
   shootCooldown: 0,
   reloadTimer: 0,
   isReloading: false,
@@ -443,6 +448,7 @@ class RivalPlayer {
     this.targetPos = new THREE.Vector3(0, 0, 21);
     this.targetYaw = 0;
     this.isCrouch = false;
+    this.slideType = 'none';
     this.weaponId = 'rifle';
     this.bobPhase = 0;
 
@@ -576,21 +582,40 @@ class RivalPlayer {
     while (dyaw > Math.PI) dyaw -= Math.PI * 2;
     this.group.rotation.y += dyaw * Math.min(1, dt * 14);
 
-    // Limb animation
+    // Limb & Slide animations
+    const lerpRate = Math.min(1, dt * 14);
     const speed = prevPos.distanceTo(this.group.position) / Math.max(0.001, dt);
-    if (speed > 0.5) {
-      this.bobPhase += dt * 11;
-      const s = Math.sin(this.bobPhase) * 0.55;
-      this.leftLeg.rotation.x = s;
-      this.rightLeg.rotation.x = -s;
+
+    if (this.slideType === 'front') {
+      this.group.rotation.x += (-0.42 - this.group.rotation.x) * lerpRate;
+      this.torso.position.y += (0.68 - this.torso.position.y) * lerpRate;
+      this.leftLeg.rotation.x += (-1.25 - this.leftLeg.rotation.x) * lerpRate;
+      this.rightLeg.rotation.x += (0.65 - this.rightLeg.rotation.x) * lerpRate;
+      this.leftArm.rotation.x += (0.35 - this.leftArm.rotation.x) * lerpRate;
+    } else if (this.slideType === 'back') {
+      this.group.rotation.x += (0.38 - this.group.rotation.x) * lerpRate;
+      this.torso.position.y += (0.74 - this.torso.position.y) * lerpRate;
+      this.leftLeg.rotation.x += (0.95 - this.leftLeg.rotation.x) * lerpRate;
+      this.rightLeg.rotation.x += (0.70 - this.rightLeg.rotation.x) * lerpRate;
+      this.leftArm.rotation.x += (-1.05 - this.leftArm.rotation.x) * lerpRate;
     } else {
-      this.leftLeg.rotation.x *= 0.85;
-      this.rightLeg.rotation.x *= 0.85;
+      this.group.rotation.x += (0 - this.group.rotation.x) * lerpRate;
+      this.leftArm.rotation.x += (-0.6 - this.leftArm.rotation.x) * lerpRate;
+
+      if (speed > 0.5) {
+        this.bobPhase += dt * 11;
+        const s = Math.sin(this.bobPhase) * 0.55;
+        this.leftLeg.rotation.x = s;
+        this.rightLeg.rotation.x = -s;
+      } else {
+        this.leftLeg.rotation.x *= 0.85;
+        this.rightLeg.rotation.x *= 0.85;
+      }
+
+      const torsoY = this.isCrouch ? 0.78 : 1.05;
+      this.torso.position.y += (torsoY - this.torso.position.y) * Math.min(1, dt * 12);
     }
 
-    // Crouch visual
-    const torsoY = this.isCrouch ? 0.78 : 1.05;
-    this.torso.position.y += (torsoY - this.torso.position.y) * Math.min(1, dt * 12);
     this.headGroup.position.y = this.torso.position.y + 0.61;
 
     this._updateNameplate();
@@ -774,6 +799,7 @@ class NetworkManager {
       rival.targetPos.set(msg.x, msg.y, msg.z);
       rival.targetYaw = msg.yaw;
       rival.isCrouch = msg.isCrouch;
+      rival.slideType = msg.slideType || 'none';
       rival.hp = msg.hp;
       if (rival.npFill) rival.npFill.style.width = `${msg.hp}%`;
     } else if (msg.type === 'shoot') {
@@ -817,6 +843,7 @@ class NetworkManager {
       z: player.pos.z,
       yaw: player.yaw,
       isCrouch: player.slideTimer > 0 || keys['ControlLeft'] || keys['KeyC'],
+      slideType: player.slideTimer > 0 ? player.slideType : 'none',
       hp: player.hp
     });
   }
@@ -1320,6 +1347,12 @@ function triggerSlide() {
   const moveDir = getMoveInputDir();
   if (moveDir.lengthSq() < 0.01) return;
   player.slideDir.copy(moveDir).normalize();
+
+  // Determine front vs back slide relative to camera look direction
+  const forward = new THREE.Vector3(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+  player.slideType = player.slideDir.dot(forward) < -0.15 ? 'back' : 'front';
+  player.lastSlideType = player.slideType;
+
   player.slideTimer = 0.52;
   player.slideCooldown = 0.75;
   playSlideSFX();
@@ -1370,14 +1403,21 @@ function updatePlayer(dt) {
   const canMove = match.phase !== 'countdown';
 
   if (canMove) {
+    const slideInd = document.getElementById('slide-indicator');
     if (player.slideTimer > 0) {
       player.slideTimer -= dt;
       const slideSpeed = baseSpeed * 1.65;
       player.pos.x += player.slideDir.x * slideSpeed * dt;
       player.pos.z += player.slideDir.z * slideSpeed * dt;
-      document.getElementById('slide-indicator').classList.remove('hidden');
+      slideInd.textContent = player.slideType === 'back' ? 'BACK SLIDE' : 'FRONT SLIDE';
+      slideInd.classList.remove('hidden');
+      if (player.slideTimer <= 0) {
+        player.slideTimer = 0;
+        player.slideType = 'none';
+      }
     } else {
-      document.getElementById('slide-indicator').classList.add('hidden');
+      player.slideType = 'none';
+      slideInd.classList.add('hidden');
       const dir = getMoveInputDir();
       if (dir.lengthSq() > 0) {
         dir.normalize();
@@ -1392,13 +1432,16 @@ function updatePlayer(dt) {
       player.vel.y = 8.2;
       player.grounded = false;
       player.slideTimer = 0;
+      player.slideType = 'none';
     }
   }
 
   player.vel.y -= 22 * dt;
   player.pos.y += player.vel.y * dt;
 
-  const targetEye = player.slideTimer > 0 ? 1.0 : 1.7;
+  const isSliding = player.slideTimer > 0;
+  const isBackSlide = (isSliding ? player.slideType : player.lastSlideType) === 'back';
+  const targetEye = isSliding ? (isBackSlide ? 1.05 : 0.95) : 1.7;
   player.eyeHeight += (targetEye - player.eyeHeight) * Math.min(1, dt * 14);
 
   let feetY = player.pos.y - player.eyeHeight;
@@ -1415,16 +1458,24 @@ function updatePlayer(dt) {
 
   resolveHorizontalCollisions(player.pos, feetY);
 
+  // Smooth front vs back slide camera & viewmodel animation blend
+  player.slideAnimBlend += ((isSliding ? 1 : 0) - player.slideAnimBlend) * Math.min(1, dt * 14);
+  const targetRoll = isSliding ? (isBackSlide ? 0.075 : -0.075) : 0;
+  const targetSlidePitch = isSliding ? (isBackSlide ? -0.055 : 0.045) : 0;
+  player.camRoll += (targetRoll - player.camRoll) * Math.min(1, dt * 14);
+  player.camSlidePitch += (targetSlidePitch - player.camSlidePitch) * Math.min(1, dt * 14);
+
   // Camera transform
   camera.position.copy(player.pos);
   camera.rotation.order = 'YXZ';
   camera.rotation.y = player.yaw;
-  camera.rotation.x = player.pitch;
-  camera.rotation.z = player.slideTimer > 0 ? -0.06 : 0;
+  camera.rotation.x = THREE.MathUtils.clamp(player.pitch + player.camSlidePitch, -1.5, 1.5);
+  camera.rotation.z = player.camRoll;
 
   // ADS FOV & Sniper Scope
   const isAds = rightMouseDown && w && !w.melee && isPointerLocked;
-  const targetFov = isAds ? w.adsFov : (player.slideTimer > 0 ? 88 : 80);
+  const slideFov = isBackSlide ? 85 : 89;
+  const targetFov = isAds ? w.adsFov : (isSliding ? slideFov : 80);
   currentFov += (targetFov - currentFov) * Math.min(1, dt * 14);
   camera.fov = currentFov;
   camera.updateProjectionMatrix();
@@ -1438,9 +1489,19 @@ function updatePlayer(dt) {
     const restY = isAds ? -0.11 : -0.18;
     const restZ = isAds ? -0.25 : -0.34;
     player.recoilOffset *= Math.max(0, 1 - dt * 14);
-    const bobY = player.grounded ? Math.sin(player.bobPhase) * 0.008 : 0;
-    activeWeaponGroup.position.set(restX, restY + bobY, restZ + player.recoilOffset);
-    activeWeaponGroup.rotation.x = player.recoilOffset * 1.4;
+    const bobY = (player.grounded && !isSliding) ? Math.sin(player.bobPhase) * 0.008 : 0;
+
+    // Distinct front-slide vs back-slide weapon viewmodel pose
+    const b = player.slideAnimBlend;
+    const wOffX = isAds ? 0 : (isBackSlide ? 0.025 : -0.045) * b;
+    const wOffY = isAds ? 0 : (isBackSlide ? 0.025 : -0.04) * b;
+    const wOffZ = isAds ? 0 : (isBackSlide ? 0.06 : -0.03) * b;
+    const wRotX = isAds ? 0 : (isBackSlide ? 0.24 : -0.12) * b;
+    const wRotZ = (isBackSlide ? -1 : 1) * (isAds ? 0.10 : 0.30) * b;
+
+    activeWeaponGroup.position.set(restX + wOffX, restY + bobY + wOffY, restZ + player.recoilOffset + wOffZ);
+    activeWeaponGroup.rotation.x = player.recoilOffset * 1.4 + wRotX;
+    activeWeaponGroup.rotation.z = wRotZ;
   }
 }
 
